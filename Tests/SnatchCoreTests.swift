@@ -217,7 +217,9 @@ final class SnatchCoreTests: XCTestCase {
         let listResp = try XCTUnwrap(JSONSerialization.jsonObject(with: listRespData) as? [String: Any])
         let listResult = try XCTUnwrap(listResp["result"] as? [String: Any])
         let tools = try XCTUnwrap(listResult["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, 14)
+        XCTAssertEqual(tools.count, 15)
+        let names = Set(tools.compactMap { $0["name"] as? String })
+        XCTAssertTrue(names.contains("snatch_set_vpn"))
 
         // Notification returns nil (no JSON-RPC response)
         let notifReq = Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8)

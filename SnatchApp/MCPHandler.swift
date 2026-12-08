@@ -14,6 +14,7 @@ public protocol SnatchControlDelegate: AnyObject {
     func mcpSetDNSUpstream(mode: DNSUpstreamMode, dohURL: String?, dotHost: String?, dotServerName: String?, dotPort: UInt16?) -> DNSConfig
     func mcpSetMode(_ mode: FirewallMode) throws -> SnatchConfig
     func mcpReloadRules() -> [String: Any]
+    func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any]
 }
 
 public final class MCPHandler {
@@ -276,6 +277,14 @@ public final class MCPHandler {
             case "snatch_reload_rules":
                 return toolJSON(delegate.mcpReloadRules())
 
+            case "snatch_set_vpn":
+                guard let enabled = args["enabled"] as? Bool else {
+                    return toolError("Missing required boolean parameter 'enabled'")
+                }
+                let profile = nonEmptyString(args["profile"])
+                let outcome = try delegate.mcpSetVPN(enabled: enabled, profile: profile)
+                return toolJSON(outcome)
+
             default:
                 return toolError("Unknown tool: \(name)")
             }
@@ -344,7 +353,7 @@ public final class MCPHandler {
     public static let toolDefinitions: [[String: Any]] = [
         [
             "name": "snatch_status",
-            "description": "Get Snatch firewall & encrypted DNS status, mode, active counts, extension health, and SSE subscribers.",
+            "description": "Get Snatch firewall, encrypted DNS, and WireGuard VPN status, mode, active counts, extension health, and SSE subscribers.",
             "inputSchema": ["type": "object", "properties": [:]],
             "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
         ],
@@ -531,6 +540,19 @@ public final class MCPHandler {
             "name": "snatch_reload_rules",
             "description": "Hot-reload config.json and rules.json from ~/.config/snatch/ and push them to the live System Extension (used after importing rules).",
             "inputSchema": ["type": "object", "properties": [:]],
+            "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_set_vpn",
+            "description": "Connect, disconnect, or switch a local WireGuard VPN profile (auto-discovered from standard wg-quick config directories).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "enabled": ["type": "boolean", "description": "true to connect the WireGuard tunnel, false to disconnect"],
+                    "profile": ["type": "string", "description": "Optional WireGuard profile name (e.g. mullvad-zrh); defaults to the active or first discovered profile"]
+                ],
+                "required": ["enabled"]
+            ],
             "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
         ]
     ]

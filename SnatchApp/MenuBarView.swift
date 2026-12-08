@@ -98,6 +98,7 @@ struct MenuBarView: View {
 
     private var shouldShowNoticeBanner: Bool {
         if controller.serverError != nil { return true }
+        if controller.wireGuardManager.lastError != nil { return true }
         switch controller.extensionManager.extensionState {
         case .activating, .needsUserApproval, .failed:
             return !controller.extensionManager.statusMessage.isEmpty
@@ -108,11 +109,15 @@ struct MenuBarView: View {
 
     private var noticeBanner: some View {
         let isError: Bool = {
-            if controller.serverError != nil { return true }
+            if controller.serverError != nil || controller.wireGuardManager.lastError != nil { return true }
             if case .failed = controller.extensionManager.extensionState { return true }
             return false
         }()
-        let text = controller.serverError.map { "MCP Server Error: \($0)" } ?? controller.extensionManager.statusMessage
+        let text: String = {
+            if let serverError = controller.serverError { return "MCP Server Error: \(serverError)" }
+            if let wgError = controller.wireGuardManager.lastError { return "WireGuard: \(wgError)" }
+            return controller.extensionManager.statusMessage
+        }()
         let tint: Color = isError ? .red : .orange
 
         return HStack(alignment: .top, spacing: 8) {
@@ -414,7 +419,62 @@ struct MenuBarView: View {
 
             cardDivider
 
-            // Row 3: Pine Agent SSE + Copy Pine Info
+            // Row 3 (conditional): WireGuard VPN (auto-discovered from standard wg-quick dirs)
+            if controller.wireGuardManager.isAvailable {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        statusDot(
+                            active: controller.wireGuardManager.isConnected,
+                            warning: controller.wireGuardManager.isBusy
+                        )
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("WireGuard VPN")
+                                .font(.system(size: 12, weight: .medium))
+                            Text(vpnStatusText)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if controller.wireGuardManager.isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.7)
+                        }
+                        Toggle("", isOn: Binding(
+                            get: { controller.wireGuardManager.isConnected },
+                            set: { controller.setVPNFromUI(enabled: $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .disabled(controller.wireGuardManager.isBusy)
+                    }
+
+                    if controller.wireGuardManager.profiles.count > 1 {
+                        FullWidthOptionalSegmentedControl(
+                            items: controller.wireGuardManager.profiles,
+                            selection: controller.wireGuardManager.profiles.first(where: {
+                                $0.name == (controller.wireGuardManager.activeProfile ?? controller.wireGuardManager.selectedProfile)
+                            }),
+                            title: { $0.name },
+                            onSelect: { profile in
+                                controller.wireGuardManager.selectedProfile = profile.name
+                                if controller.wireGuardManager.isConnected {
+                                    controller.setVPNFromUI(enabled: true, profile: profile.name)
+                                }
+                            }
+                        )
+                        .disabled(controller.wireGuardManager.isBusy)
+                    }
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+
+                cardDivider
+            }
+
+            // Row 4: Pine Agent SSE + Copy Pine Info
             HStack(spacing: 10) {
                 statusDot(active: controller.sseClientCount > 0, warning: false)
                 VStack(alignment: .leading, spacing: 1) {
@@ -464,6 +524,19 @@ struct MenuBarView: View {
     private var filterStatusText: String {
         if !controller.extensionManager.filterEnabled { return "Off" }
         return controller.stats.filterRunning ? "Active" : "Starting…"
+    }
+
+    private var vpnStatusText: String {
+        if controller.wireGuardManager.isBusy {
+            return controller.wireGuardManager.isConnected ? "Disconnecting…" : "Connecting…"
+        }
+        if let active = controller.wireGuardManager.activeProfile {
+            return active
+        }
+        if let selected = controller.wireGuardManager.selectedProfile {
+            return "Off · \(selected)"
+        }
+        return "Off"
     }
 
     private var pineStatusText: String {

@@ -1,0 +1,319 @@
+import Foundation
+
+public struct WireGuardProfile: Identifiable, Equatable, Hashable, Sendable {
+    public let name: String
+    public let configPath: String
+
+    public var id: String { name }
+}
+
+public enum WireGuardError: LocalizedError {
+    case wgQuickNotFound
+    case noProfilesFound
+    case unknownProfile(String)
+    case sudoNotConfigured(String)
+    case commandFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .wgQuickNotFound:
+            return "wg-quick not found. Install wireguard-tools (e.g. brew install wireguard-tools)."
+        case .noProfilesFound:
+            return "No WireGuard .conf profiles found in /opt/homebrew/etc/wireguard, /usr/local/etc/wireguard, or /etc/wireguard."
+        case .unknownProfile(let name):
+            return "WireGuard profile '\(name)' not found."
+        case .sudoNotConfigured(let wgPath):
+            return "Passwordless sudo is not configured for \(wgPath). Toggle from Snatch's menu bar or add a scoped /etc/sudoers.d/snatch-wireguard rule."
+        case .commandFailed(let msg):
+            return msg
+        }
+    }
+}
+
+/// Generic WireGuard tunnel controller using standard wg-quick configs.
+/// Never reads .conf file contents (never touches private keys); inspects only
+/// filenames and /var/run/wireguard/*.name runtime markers.
+final class WireGuardManager: ObservableObject {
+    @Published var profiles: [WireGuardProfile] = []
+    @Published var activeProfile: String?
+    @Published var selectedProfile: String?
+    @Published var isBusy: Bool = false
+    @Published var lastError: String?
+
+    private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.wireguard", qos: .userInitiated)
+    private let stateLock = NSLock()
+
+    private static let configDirectories = [
+        "/opt/homebrew/etc/wireguard",
+        "/usr/local/etc/wireguard",
+        "/etc/wireguard"
+    ]
+
+    private static let wgQuickCandidates = [
+        "/opt/homebrew/bin/wg-quick",
+        "/usr/local/bin/wg-quick"
+    ]
+
+    private static let runtimeDir = "/var/run/wireguard"
+    private static let safePathEnv = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    var wgQuickPath: String? {
+        Self.wgQuickCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    var isAvailable: Bool {
+        !profiles.isEmpty && wgQuickPath != nil
+    }
+
+    var isConnected: Bool {
+        activeProfile != nil
+    }
+
+    init() {
+        refresh()
+    }
+
+    func refresh() {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let discovered = self.discoverProfiles()
+            let active = self.detectActiveProfile(among: discovered)
+            DispatchQueue.main.async {
+                self.profiles = discovered
+                self.activeProfile = active
+                if let active {
+                    self.selectedProfile = active
+                } else if self.selectedProfile == nil || !discovered.contains(where: { $0.name == self.selectedProfile }) {
+                    self.selectedProfile = discovered.first?.name
+                }
+            }
+        }
+    }
+
+    func statusDictionary() -> [String: Any] {
+        let discovered = discoverProfiles()
+        let active = detectActiveProfile(among: discovered)
+        return [
+            "available": !discovered.isEmpty && wgQuickPath != nil,
+            "connected": active != nil,
+            "active_profile": active as Any,
+            "profiles": discovered.map(\.name),
+            "wg_quick_path": wgQuickPath as Any
+        ]
+    }
+
+    /// Synchronous toggle used by MCP (never shows a GUI password dialog).
+    func setEnabledSync(enabled: Bool, profile requestedProfile: String?) throws -> [String: Any] {
+        try performToggle(enabled: enabled, profile: requestedProfile, interactive: false)
+    }
+
+    /// Async toggle used by the Menu Bar UI (tries passwordless sudo first, falls back to macOS admin prompt).
+    func setEnabledFromUI(enabled: Bool, profile requestedProfile: String? = nil, completion: (() -> Void)? = nil) {
+        DispatchQueue.main.async {
+            self.isBusy = true
+            self.lastError = nil
+        }
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try self.performToggle(enabled: enabled, profile: requestedProfile, interactive: true)
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.lastError = nil
+                    completion?()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.lastError = error.localizedDescription
+                    completion?()
+                }
+            }
+        }
+    }
+
+    // MARK: - Core Toggle Implementation
+
+    private func performToggle(enabled: Bool, profile requestedProfile: String?, interactive: Bool) throws -> [String: Any] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        guard let wgQuick = wgQuickPath else {
+            throw WireGuardError.wgQuickNotFound
+        }
+
+        let discovered = discoverProfiles()
+        guard !discovered.isEmpty else {
+            throw WireGuardError.noProfilesFound
+        }
+
+        let currentActive = detectActiveProfile(among: discovered)
+
+        if enabled {
+            let targetName: String
+            if let requestedProfile, !requestedProfile.isEmpty {
+                guard discovered.contains(where: { $0.name == requestedProfile }) else {
+                    throw WireGuardError.unknownProfile(requestedProfile)
+                }
+                targetName = requestedProfile
+            } else {
+                targetName = currentActive ?? selectedProfile ?? discovered[0].name
+            }
+
+            if currentActive == targetName {
+                syncPublishedState(discovered: discovered, active: targetName)
+                return statusDictionary()
+            }
+
+            if let existing = currentActive, existing != targetName {
+                try runWGQuick(wgQuick, action: "down", profile: existing, interactive: interactive)
+            }
+            try runWGQuick(wgQuick, action: "up", profile: targetName, interactive: interactive)
+
+            let updatedActive = detectActiveProfile(among: discovered) ?? targetName
+            syncPublishedState(discovered: discovered, active: updatedActive)
+            return statusDictionary()
+        } else {
+            let targetName: String?
+            if let requestedProfile, !requestedProfile.isEmpty {
+                guard discovered.contains(where: { $0.name == requestedProfile }) else {
+                    throw WireGuardError.unknownProfile(requestedProfile)
+                }
+                targetName = requestedProfile
+            } else {
+                targetName = currentActive
+            }
+
+            if let targetName, currentActive == targetName || requestedProfile != nil {
+                try runWGQuick(wgQuick, action: "down", profile: targetName, interactive: interactive)
+            }
+
+            let updatedActive = detectActiveProfile(among: discovered)
+            syncPublishedState(discovered: discovered, active: updatedActive)
+            return statusDictionary()
+        }
+    }
+
+    private func syncPublishedState(discovered: [WireGuardProfile], active: String?) {
+        DispatchQueue.main.async {
+            self.profiles = discovered
+            self.activeProfile = active
+            if let active {
+                self.selectedProfile = active
+            }
+        }
+    }
+
+    // MARK: - Discovery & Runtime Detection
+
+    private func discoverProfiles() -> [WireGuardProfile] {
+        let fm = FileManager.default
+        var seen = Set<String>()
+        var result: [WireGuardProfile] = []
+
+        for dir in Self.configDirectories {
+            guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for file in items.sorted() where file.hasSuffix(".conf") {
+                let stem = String(file.dropLast(5))
+                guard Self.isSafeProfileName(stem), !seen.contains(stem) else { continue }
+                seen.insert(stem)
+                result.append(WireGuardProfile(name: stem, configPath: (dir as NSString).appendingPathComponent(file)))
+            }
+        }
+        return result
+    }
+
+    private func detectActiveProfile(among profiles: [WireGuardProfile]) -> String? {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: Self.runtimeDir) else {
+            return nil
+        }
+        // Require at least one active utun socket alongside the .name marker so stale markers don't false-positive.
+        let hasSocket = entries.contains { $0.hasSuffix(".sock") }
+        guard hasSocket else { return nil }
+
+        let nameMarkers = Set(entries.filter { $0.hasSuffix(".name") }.map { String($0.dropLast(5)) })
+        for profile in profiles {
+            if nameMarkers.contains(profile.name) {
+                return profile.name
+            }
+        }
+        return nameMarkers.sorted().first
+    }
+
+    static func isSafeProfileName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 64 else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        return name.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    // MARK: - Process Execution
+
+    private func runWGQuick(_ wgQuick: String, action: String, profile: String, interactive: Bool) throws {
+        guard action == "up" || action == "down", Self.isSafeProfileName(profile) else {
+            throw WireGuardError.commandFailed("Invalid WireGuard action or profile name.")
+        }
+
+        // 1. Try non-interactive passwordless sudo first (instant if /etc/sudoers.d/snatch-wireguard is installed)
+        let (code, output) = runProcess(
+            executable: "/usr/bin/sudo",
+            arguments: ["-n", wgQuick, action, profile],
+            environment: ["PATH": Self.safePathEnv]
+        )
+        if code == 0 {
+            return
+        }
+
+        let needsPassword = output.lowercased().contains("password is required")
+            || output.lowercased().contains("a password is required")
+            || output.lowercased().contains("not allowed to execute")
+
+        if !needsPassword {
+            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw WireGuardError.commandFailed(trimmed.isEmpty ? "wg-quick \(action) \(profile) failed (exit \(code))." : trimmed)
+        }
+
+        guard interactive else {
+            throw WireGuardError.sudoNotConfigured(wgQuick)
+        }
+
+        // 2. Interactive UI fallback: macOS native administrator prompt (Touch ID / password)
+        let shellCmd = "PATH=\(Self.safePathEnv) \(wgQuick) \(action) \(profile)"
+        let script = "do shell script \"\(shellCmd)\" with administrator privileges"
+        let (osaCode, osaOutput) = runProcess(
+            executable: "/usr/bin/osascript",
+            arguments: ["-e", script],
+            environment: nil
+        )
+        if osaCode != 0 {
+            let trimmed = osaOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().contains("user canceled") || trimmed.contains("-128") {
+                return
+            }
+            throw WireGuardError.commandFailed(trimmed.isEmpty ? "Administrator authorization failed." : trimmed)
+        }
+    }
+
+    private func runProcess(executable: String, arguments: [String], environment: [String: String]?) -> (Int32, String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        if let environment {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in environment { env[k] = v }
+            proc.environment = env
+        }
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            return (proc.terminationStatus, text)
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+    }
+}

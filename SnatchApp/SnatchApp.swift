@@ -7,6 +7,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     let ruleStore: RuleStore
     let extensionManager: SystemExtensionManager
     let extensionClient: ExtensionClient
+    let wireGuardManager: WireGuardManager
     let mcpHandler: MCPHandler
     let httpServer: LocalHTTPServer
 
@@ -37,6 +38,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         self.rules = store.allRules()
         self.extensionManager = SystemExtensionManager()
         self.extensionClient = ExtensionClient()
+        self.wireGuardManager = WireGuardManager()
         self.mcpHandler = MCPHandler()
         self.httpServer = LocalHTTPServer(
             port: store.currentConfig().mcpPort,
@@ -46,8 +48,12 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
         self.mcpHandler.delegate = self
 
-        // Forward extensionManager updates so SwiftUI menu bar re-renders cleanly
+        // Forward child ObservableObject updates so SwiftUI menu bar re-renders cleanly
         extensionManager.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        wireGuardManager.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -245,6 +251,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         extensionManager.refreshProviderStates(autoUpgradeIfInstalled: true)
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshSnapshot()
+            self?.wireGuardManager.refresh()
         }
         auditDigestTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
             self?.flushAuditDigest()
@@ -313,6 +320,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
     func setDNSUpstreamFromUI(mode: DNSUpstreamMode, dohURL: String? = nil, dotHost: String? = nil, dotServerName: String? = nil) {
         _ = mcpSetDNSUpstream(mode: mode, dohURL: dohURL, dotHost: dotHost, dotServerName: dotServerName, dotPort: 853)
+    }
+
+    func setVPNFromUI(enabled: Bool, profile: String? = nil) {
+        wireGuardManager.setEnabledFromUI(enabled: enabled, profile: profile)
     }
 
     func decideFromUI(pending: PendingFlow, action: RuleAction, remember: RulePersistence) {
@@ -455,7 +466,8 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             "total_timed_out": currentStats.totalTimedOut,
             "total_dns_queries": currentStats.totalDNSQueries,
             "total_dns_blocked": currentStats.totalDNSBlocked,
-            "dns_cache_entries": currentStats.dnsCacheEntries
+            "dns_cache_entries": currentStats.dnsCacheEntries,
+            "vpn": wireGuardManager.statusDictionary()
         ]
     }
 
@@ -591,6 +603,22 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             "rule_count": all.count,
             "dns_blocklist_count": cfg.dns.blocklist.count
         ]
+    }
+
+    func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any] {
+        let result = try wireGuardManager.setEnabledSync(enabled: enabled, profile: profile)
+        struct VPNEvent: Encodable {
+            let connected: Bool
+            let active_profile: String?
+        }
+        httpServer.broadcastEvent(
+            name: "vpn_changed",
+            payload: VPNEvent(
+                connected: (result["connected"] as? Bool) ?? false,
+                active_profile: result["active_profile"] as? String
+            )
+        )
+        return result
     }
 }
 

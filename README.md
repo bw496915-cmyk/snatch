@@ -17,8 +17,8 @@ If no Pine SSE client is connected, Snatch automatically fails open so your Mac 
 - **`Snatch.app` (`SnatchApp/`)** — Lightweight SwiftUI menu bar host app:
   - Installs, activates, and auto-upgrades the bundled System Extension (`OSSystemExtensionManager`, `NEFilterManager`, `NEDNSProxyManager`).
   - Runs an authenticated localhost-only HTTP server (`127.0.0.1:47717`):
-    - `POST /mcp` — Streamable HTTP MCP server (14 tools with `readOnlyHint` annotations & daemon-side guardrails).
-    - `GET /events` — Server-Sent Events (SSE) stream (`pending_batch`, `audit_digest`, `flow_resolved`, `dns_blocked`, `mode_changed`).
+    - `POST /mcp` — Streamable HTTP MCP server (15 tools with `readOnlyHint` annotations & daemon-side guardrails).
+    - `GET /events` — Server-Sent Events (SSE) stream (`pending_batch`, `audit_digest`, `flow_resolved`, `dns_blocked`, `mode_changed`, `vpn_changed`).
     - `GET /health` — Local liveness check.
   - Bundles `snatch-mcp-stdio.py` in `Contents/Resources/` for sandboxed stdio MCP clients.
   - Persists config, permanent rules, and a `0600` bearer token under `~/.config/snatch/`.
@@ -57,6 +57,18 @@ sudo littlesnitch export-model > /tmp/ls-model.json && python3 scripts/import-li
 ```
 
 *(Requires "Allow access via command-line interface" enabled temporarily in Little Snitch → Settings → Security.)*
+
+## Optional: WireGuard VPN Integration
+
+Snatch automatically detects standard `wg-quick` `.conf` profiles in `/opt/homebrew/etc/wireguard/`, `/usr/local/etc/wireguard/`, and `/etc/wireguard/` (works with any WireGuard provider — Mullvad, IVPN, ProtonVPN, or self-hosted). When profiles are present, Snatch shows a **WireGuard VPN** toggle (and profile switcher if multiple configs exist) in the menu bar and exposes the `snatch_set_vpn` MCP tool so your Pine agent can toggle or switch profiles on demand.
+
+- Snatch never reads `.conf` file contents (private keys are untouched); it reads only profile filenames and `/var/run/wireguard/` runtime markers.
+- From the menu bar, Snatch falls back to macOS's native administrator prompt automatically. For instant, passwordless UI & MCP toggling, add a narrowly scoped `/etc/sudoers.d/snatch-wireguard` rule:
+
+```text
+Defaults!/opt/homebrew/bin/wg-quick secure_path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+%admin ALL=(root) NOPASSWD: /opt/homebrew/bin/wg-quick up *, /opt/homebrew/bin/wg-quick down *
+```
 
 ## Guardrails
 
