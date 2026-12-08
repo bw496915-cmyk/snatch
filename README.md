@@ -1,37 +1,66 @@
 # Snatch
 
-Agent-driven macOS application firewall (`NEFilterDataProvider`) + encrypted DNS proxy (`NEDNSProxyProvider` with DoH/DoT) built for [Pine](https://github.com/pmndre/pine).
+Agent-driven macOS application firewall (`NEFilterDataProvider`), encrypted DNS proxy (`NEDNSProxyProvider` with DoH/DoT), and optional WireGuard VPN controller built for [Pine](https://github.com/pmndre/pine) — or any MCP client.
+
+Snatch puts a fast, in-memory Swift data plane in macOS's Network Extension framework and exposes a localhost-only MCP + SSE control plane so an AI agent handles unknown connections, telemetry blocking, and VPN toggles without interrupting you on routine traffic.
+
+## Highlights
+
+- **3-Tier Smart Guard firewall (`NEFilterDataProvider`):** Microsecond rule matching by code-signing ID, Apple Team ID, binary path/prefix, domain/wildcard, IP/CIDR, port, and protocol — with TLS ClientHello SNI and HTTP `Host` peeking plus `KERN_PROCARGS2` command-line inspection.
+- **Encrypted DNS (`NEDNSProxyProvider`):** System-wide DoH (RFC 8484) and DoT (TLS:853) in the same System Extension process, feeding an in-memory IP→domain cache directly to the firewall, with per-domain `NXDOMAIN` blocking and local/split-DNS passthrough (`.local`, Tailscale MagicDNS, etc.).
+- **Generic WireGuard VPN control:** Auto-discovers standard `wg-quick` `.conf` profiles (Mullvad, IVPN, ProtonVPN, self-hosted) with a menu bar toggle, multi-profile switcher, and `snatch_set_vpn` MCP tool — without ever reading private keys.
+- **Zero-deadlock Pine integration:** Immutable anti-deadlock rules, automatic fail-open if no SSE agent is attached, per-process storm coalescing, and debounced `pending_batch` + `audit_digest` SSE streams.
+- **Little Snitch 6 rule importer:** Migrate existing allow/deny rules, `via` CLI rules, and DNS encryption exceptions in one command.
 
 ## How Smart Guard Works
 
-Snatch defaults to **`smart_guard`** mode so your Mac stays responsive and your AI agent is only woken on high-signal events:
+Snatch defaults to **`smart_guard`** mode so your Mac stays responsive and your agent only wakes up on high-signal events:
 
-- **Tier 1 (fast-path, 0ms, no events):** Existing rules, Apple platform binaries, loopback, LAN/RFC1918, Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine's own control plane.
-- **Tier 2 (silent allow + quiet async audit):** Signed macOS apps and extensions on standard ports pass immediately with zero pausing. Newly seen `(app, domain)` pairs are deduplicated into a quiet 45s `audit_digest` SSE event so your agent can curate rules or block telemetry in the background.
-- **Tier 3 (pause & ask Pine):** Only genuinely suspicious outbound traffic pauses and fires `pending_batch` — unsigned or ad-hoc binaries, shells/scripts/CLI tools (`bash`, `curl`, `python`, `node`, `osascript`), binaries running from `/tmp` or `~/Downloads`, or raw-IP connections on non-standard ports.
+| Tier | Matches | Action | Agent woken? |
+|---|---|---|---|
+| **1. Fast-path** | Existing rules, Apple platform binaries, loopback, LAN/RFC1918, Tailscale `100.64.0.0/10`, Snatch, Pine control plane | Allow/deny in microseconds | Never |
+| **2. Silent Allow + Audit** | Signed apps & VPN extensions on standard ports | Allow immediately (zero pause); deduplicate `(app, base_domain)` | Quiet `audit_digest` every 45s |
+| **3. Pause & Ask Pine** | Unsigned/ad-hoc binaries, shells/scripts (`bash`, `curl`, `python`, `node`, `osascript`), `/tmp` & `~/Downloads` binaries, raw-IP non-standard ports | Pause flow (25s TCP / 8s UDP) | Immediate `pending_batch` |
 
-If no Pine SSE client is connected, Snatch automatically fails open so your Mac never stalls.
+If no SSE client is connected (`sse_clients == 0`), Snatch automatically fails open so your Mac never stalls.
 
 ## Architecture
 
-- **`Snatch.app` (`SnatchApp/`)** — Lightweight SwiftUI menu bar host app:
-  - Installs, activates, and auto-upgrades the bundled System Extension (`OSSystemExtensionManager`, `NEFilterManager`, `NEDNSProxyManager`).
-  - Runs an authenticated localhost-only HTTP server (`127.0.0.1:47717`):
-    - `POST /mcp` — Streamable HTTP MCP server (15 tools with `readOnlyHint` annotations & daemon-side guardrails).
-    - `GET /events` — Server-Sent Events (SSE) stream (`pending_batch`, `audit_digest`, `flow_resolved`, `dns_blocked`, `mode_changed`, `vpn_changed`).
-    - `GET /health` — Local liveness check.
-  - Bundles `snatch-mcp-stdio.py` in `Contents/Resources/` for sandboxed stdio MCP clients.
-  - Persists config, permanent rules, and a `0600` bearer token under `~/.config/snatch/`.
-- **`dev.drcmda.snatch.network.systemextension` (`SnatchExtension/`)** — Single Network System Extension hosting both providers in one process:
-  - **`FilterDataProvider` (`NEFilterDataProvider`)** — 3-tier Smart Guard classification, TLS ClientHello SNI & HTTP `Host` peeking, per-process storm coalescing, timeout fallback (25s TCP / 8s UDP), and kernel-verified XPC (`setCodeSigningRequirement`).
-  - **`DNSProxyProvider` (`NEDNSProxyProvider`)** — Per-process UDP & TCP DNS interception, domain blocklist (`NXDOMAIN`), encrypted DoH (RFC 8484) and DoT (TLS:853), LAN/split-DNS passthrough (e.g. `.local`, Tailscale MagicDNS), and an in-memory IP→domain cache shared directly with `FilterDataProvider`.
-- **`Shared/`** — Pure Swift models, specificity-ranked rule engine, packet parsers, process/codesign/argv inspector, and XPC protocol.
+```text
+┌──────────────────────────────────────────────────────────────────────────┐
+│  Snatch.app (Menu Bar Host + Local Control Plane)                        │
+│  ├─ MenuBarView + SystemExtensionManager + WireGuardManager              │
+│  ├─ RuleStore (~/.config/snatch/{config.json,rules.json,token})          │
+│  └─ LocalHTTPServer (127.0.0.1:47717, Bearer auth)                       │
+│     ├─ POST /mcp     (15 MCP tools, readOnlyHint annotations)            │
+│     ├─ GET  /events  (SSE: pending_batch, audit_digest, flow_resolved,   │
+│     │                      dns_blocked, mode_changed, vpn_changed)       │
+│     └─ GET  /health                                                      │
+└──────────────────────────────▲───────────────────────────────────────────┘
+                               │ Mach XPC (kernel-verified code signature)
+┌──────────────────────────────▼───────────────────────────────────────────┐
+│  dev.drcmda.snatch.network.systemextension (Single NE Process)           │
+│  ├─ FilterDataProvider  (NEFilterDataProvider — SNI/Host peek + pause)   │
+│  ├─ DNSProxyProvider    (NEDNSProxyProvider — DoH/DoT + blocklist)       │
+│  └─ ExtensionCore       (shared IP→domain cache, rule engine, queues)    │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+### Repository Layout
+
+- `SnatchApp/` — Menu bar SwiftUI app, `SystemExtensionManager`, `WireGuardManager`, `RuleStore`, `LocalHTTPServer`, `MCPHandler`, and `ExtensionClient`.
+- `SnatchExtension/` — Combined `FilterDataProvider` + `DNSProxyProvider` Network System Extension and `ExtensionCore`.
+- `Shared/` — Pure Swift models, specificity-ranked `RuleEngine`, TLS/HTTP/DNS `PacketParsers`, `ProcessInspector` (`SecCode` + `libproc` + `KERN_PROCARGS2`), and XPC protocol.
+- `scripts/` — `snatch-mcp-stdio.py` (bundled stdio MCP bridge), `import-littlesnitch.py` (Little Snitch 6 importer), and `patch-mullvad-wg.py` (Tailscale-compatible `wg-quick` config helper).
+- `Tests/` — `SnatchCoreTests` unit test suite (rule specificity, TLS SNI / HTTP Host / DNS parsing, Smart Guard classifier, Pine anti-deadlock, MCP guardrails & protocol).
 
 ## Build, Test & Install
 
-Requires macOS 15+, Xcode, `xcodegen`, and a paid Apple Developer account with the Network Extension capability. If building with your own Apple Developer account, update `DEVELOPMENT_TEAM` in `project.yml` and `teamID` in `Shared/SharedConstants.swift`.
+**Requirements:** macOS 15+, Xcode, `xcodegen`, and a paid Apple Developer account with the Network Extension capability (`content-filter-provider` and `dns-proxy`).
 
-macOS requires System Extension host apps to live in `/Applications`:
+If building with your own Apple Developer team, update `DEVELOPMENT_TEAM` in [project.yml](project.yml) and `teamID` in [Shared/SharedConstants.swift](Shared/SharedConstants.swift).
+
+macOS requires System Extension host apps to run from `/Applications`:
 
 ```bash
 # Run unit tests
@@ -41,37 +70,64 @@ make test
 make run
 ```
 
-On first launch, click **Install & Activate System Extension** in the Snatch menu bar popover, then approve Snatch in **System Settings → General → Login Items & Extensions → Network Extensions** and accept the macOS Filter & DNS Proxy prompts.
+On first launch, click the shield icon in your menu bar → **Install & Activate System Extension**, approve Snatch in **System Settings → General → Login Items & Extensions → Network Extensions**, and click **Allow** on the Filter and DNS Proxy prompts.
 
 ## Connecting to a Pine Agent
 
-1. Click **Copy Pine Info** in the Snatch menu bar popover and paste it into your Pine firewall agent (or see [PINE_AGENT_SETUP.md](PINE_AGENT_SETUP.md)).
-2. Your agent never reads `~/.config/snatch/token` directly — it prompts you to run `pbcopy < ~/.config/snatch/token` and then opens Pine's native secret dialogs (`add_mcp_server` + `add_source`) for you to paste into.
+1. Click **Copy Pine Info** in the Snatch menu bar popover and paste it into your Pine firewall agent (full guide in [PINE_AGENT_SETUP.md](PINE_AGENT_SETUP.md)).
+2. Your agent never reads `~/.config/snatch/token` directly — it gives you a runnable `pbcopy < ~/.config/snatch/token` block first, waits for it to finish, and then opens Pine's native secret dialogs (`add_mcp_server` + `add_source`) so you can paste (`⌘V`) safely.
+3. For sandboxed agents, Snatch bundles `snatch-mcp-stdio.py` inside `/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py`. Direct Streamable HTTP clients can connect to `http://127.0.0.1:47717/mcp` with `Authorization: Bearer <token>`.
+
+## MCP Tools Reference (15 Tools)
+
+All tools include MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) for safe integration with Pine's `approve: "tainted"` policy.
+
+| Tool | Access | Description |
+|---|---|---|
+| `snatch_status` | Read-only | Firewall mode, extension health, DNS config, WireGuard VPN status, counts, and SSE subscribers |
+| `snatch_list_pending` | Read-only | Currently paused outbound flows awaiting a decision |
+| `snatch_list_rules` | Read-only | List rules (filterable by `process`, `host`, `action`) |
+| `snatch_recent_connections` | Read-only | Recent connection log entries |
+| `snatch_recent_dns` | Read-only | Recent encrypted DNS query log entries |
+| `snatch_inspect_process` | Read-only | Inspect a binary on disk (code signature, Team ID, entitlements, SHA-256) |
+| `snatch_decide_flow` | Mutating | Allow or deny a single paused flow (`once`, `session`, or `permanent`) |
+| `snatch_decide_batch` | Mutating | Resolve multiple paused flows in one call (saving a rule unblocks matching pending flows immediately) |
+| `snatch_add_rule` | Mutating | Add an explicit process/host rule (optional TTL) |
+| `snatch_remove_rule` | Mutating | Delete a non-immutable rule by UUID |
+| `snatch_dns_block` | Mutating | Add or remove a domain (`exact` or `*.wildcard`) from the DNS blocklist |
+| `snatch_set_dns_upstream` | Mutating | Switch encrypted DNS upstream (`doh`, `dot`, or `system`) |
+| `snatch_set_mode` | Mutating | Switch mode (`smart_guard`, `ask_pine`, `silent_allow`, `silent_deny`) |
+| `snatch_reload_rules` | Mutating | Hot-reload `config.json` and `rules.json` from `~/.config/snatch/` |
+| `snatch_set_vpn` | Mutating | Connect, disconnect, or switch a discovered WireGuard VPN profile (`{enabled, profile?}`) |
+
+## Optional: WireGuard VPN + Tailscale Coexistence
+
+Snatch automatically detects standard `wg-quick` `.conf` profiles in `/opt/homebrew/etc/wireguard/`, `/usr/local/etc/wireguard/`, and `/etc/wireguard/` (works with Mullvad, IVPN, ProtonVPN, or any self-hosted WireGuard server). If no configs exist, the VPN UI stays hidden.
+
+- **Key safety:** Snatch never opens or reads `.conf` contents — it inspects only filenames and `/var/run/wireguard/` runtime markers.
+- **Coexisting with Tailscale:** Many standalone VPN apps install `pf` firewall rules that block Tailscale's `100.64.0.0/10` subnet and MagicDNS. Using `wireguard-tools` (`brew install wireguard-tools`) with a standard WireGuard `.conf` avoids that conflict: `wg-quick` routes internet traffic through WireGuard while macOS's longest-prefix routing keeps Tailscale and LAN traffic direct, and Snatch's DoH tunnels public DNS through WireGuard while keeping Tailscale MagicDNS intact.
+- **Helper script for Mullvad configs:**
+  ```bash
+  python3 scripts/patch-mullvad-wg.py ~/Downloads/ch-zrh-wg-001.conf /opt/homebrew/etc/wireguard/mullvad-zrh.conf
+  ```
+- **Passwordless menu bar & MCP toggling:** From the menu bar, Snatch falls back to macOS's native Touch ID / admin prompt automatically. For instant passwordless toggling from both the menu bar and Pine (`snatch_set_vpn`), install a scoped `/etc/sudoers.d/snatch-wireguard` rule:
+  ```bash
+  printf 'Defaults!/opt/homebrew/bin/wg-quick secure_path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"\n%%admin ALL=(root) NOPASSWD: /opt/homebrew/bin/wg-quick up *, /opt/homebrew/bin/wg-quick down *\n' | sudo tee /etc/sudoers.d/snatch-wireguard >/dev/null && sudo chmod 0440 /etc/sudoers.d/snatch-wireguard && sudo visudo -cf /etc/sudoers.d/snatch-wireguard
+  ```
 
 ## Importing Little Snitch 6 Rules
 
-You can migrate existing Little Snitch 6 rules (including `via` CLI rules, deny rules, and DNS encryption exceptions such as Tailscale MagicDNS):
+Migrate existing Little Snitch 6 rules (including `via` CLI rules, personal deny rules, and DNS encryption exceptions such as Tailscale MagicDNS):
 
 ```bash
 sudo littlesnitch export-model > /tmp/ls-model.json && python3 scripts/import-littlesnitch.py /tmp/ls-model.json && rm -f /tmp/ls-model.json
 ```
 
-*(Requires "Allow access via command-line interface" enabled temporarily in Little Snitch → Settings → Security.)*
+*(Temporarily enable **Allow access via command-line interface** in Little Snitch → Settings → Security, then turn it back off afterward.)*
 
-## Optional: WireGuard VPN Integration
-
-Snatch automatically detects standard `wg-quick` `.conf` profiles in `/opt/homebrew/etc/wireguard/`, `/usr/local/etc/wireguard/`, and `/etc/wireguard/` (works with any WireGuard provider — Mullvad, IVPN, ProtonVPN, or self-hosted). When profiles are present, Snatch shows a **WireGuard VPN** toggle (and profile switcher if multiple configs exist) in the menu bar and exposes the `snatch_set_vpn` MCP tool so your Pine agent can toggle or switch profiles on demand.
-
-- Snatch never reads `.conf` file contents (private keys are untouched); it reads only profile filenames and `/var/run/wireguard/` runtime markers.
-- From the menu bar, Snatch falls back to macOS's native administrator prompt automatically. For instant, passwordless UI & MCP toggling, add a narrowly scoped `/etc/sudoers.d/snatch-wireguard` rule:
-
-```text
-Defaults!/opt/homebrew/bin/wg-quick secure_path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-%admin ALL=(root) NOPASSWD: /opt/homebrew/bin/wg-quick up *, /opt/homebrew/bin/wg-quick down *
-```
-
-## Guardrails
+## Security & Guardrails
 
 - **Anti-deadlock rules (immutable):** Loopback, Snatch itself, `mDNSResponder`, `trustd`, and Pine's control plane are always allowed so the agent cannot lock itself out while deciding on flows.
-- **MCP restrictions:** Agents cannot switch Snatch into `allow_all` bypass mode, delete immutable rules, or create global `any_process + any_host` allow rules.
-- **XPC authentication:** The System Extension enforces `NSXPCConnection.setCodeSigningRequirement` so only the signed `Snatch.app` host binary can connect.
+- **MCP guardrails:** Agents cannot activate `allow_all` bypass mode, delete immutable rules, or create global `any_process + any_host` allow rules.
+- **Kernel-enforced XPC auth:** The System Extension enforces `NSXPCConnection.setCodeSigningRequirement` so only the signed `Snatch.app` host binary can connect to it.
+- **Localhost-only API:** The HTTP/MCP/SSE server binds strictly to `127.0.0.1` with a `0600` random 256-bit bearer token.

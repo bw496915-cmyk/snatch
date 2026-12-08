@@ -58,10 +58,10 @@ Subscribe to **`pending_batch`** (high-signal Tier 3 paused flows):
 
 *(Optional second source `snatch_audit` with `event: "audit_digest"`, `ask: ["token"]`, `throttle: "60s"` if you also want the agent to passively review newly seen signed apps and block telemetry/trackers in the background.)*
 
-## 4. Available Snatch MCP Tools (14 tools)
+## 4. Available Snatch MCP Tools (15 tools)
 
-- **Read-only (`readOnlyHint: true`):** `snatch_status`, `snatch_list_pending`, `snatch_list_rules`, `snatch_recent_connections`, `snatch_recent_dns`, `snatch_inspect_process`.
-- **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block`, `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_allow` | `silent_deny`), `snatch_reload_rules`.
+- **Read-only (`readOnlyHint: true`):** `snatch_status` (includes `vpn` status), `snatch_list_pending`, `snatch_list_rules`, `snatch_recent_connections`, `snatch_recent_dns`, `snatch_inspect_process`.
+- **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block`, `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_allow` | `silent_deny`), `snatch_reload_rules`, `snatch_set_vpn` (`{enabled, profile?}` for toggling discovered WireGuard VPN profiles).
 
 ## 5. `AGENTS.md` for the `snatch` Agent
 
