@@ -1,0 +1,105 @@
+name: Snatch
+options:
+  bundleIdPrefix: dev.drcmda.snatch
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "27.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: 4PA764VSFN
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ENABLE_HARDENED_RUNTIME: YES
+    GENERATE_INFOPLIST_FILE: NO
+    CURRENT_PROJECT_VERSION: "1"
+    OTHER_LDFLAGS: "$(inherited) -lbsm"
+
+targets:
+  Snatch:
+    type: application
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: SnatchApp
+      - path: scripts/snatch-mcp-stdio.py
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: Snatch
+        PRODUCT_MODULE_NAME: Snatch
+        PRODUCT_BUNDLE_IDENTIFIER: dev.drcmda.snatch
+        INFOPLIST_FILE: SnatchApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: SnatchApp/SnatchApp.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+        COMBINE_HIDPI_IMAGES: YES
+    dependencies:
+      - target: SnatchNetworkExtension
+        embed: true
+        codeSign: true
+      - sdk: NetworkExtension.framework
+      - sdk: SystemExtensions.framework
+      - sdk: Security.framework
+      - sdk: Network.framework
+      - sdk: CryptoKit.framework
+
+  SnatchNetworkExtension:
+    type: system-extension
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: SnatchExtension
+    settings:
+      base:
+        PRODUCT_NAME: dev.drcmda.snatch.network
+        PRODUCT_MODULE_NAME: SnatchNetworkExtension
+        PRODUCT_BUNDLE_IDENTIFIER: dev.drcmda.snatch.network
+        WRAPPER_EXTENSION: systemextension
+        INFOPLIST_FILE: SnatchExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: SnatchExtension/SnatchExtension.entitlements
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: Network.framework
+      - sdk: CryptoKit.framework
+
+  SnatchCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Shared
+      - path: SnatchApp/RuleStore.swift
+      - path: SnatchApp/MCPHandler.swift
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_NAME: SnatchCoreTests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.drcmda.snatch.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: NO
+    dependencies:
+      - sdk: Security.framework
+      - sdk: CryptoKit.framework
+      - sdk: Network.framework
+
+schemes:
+  Snatch:
+    build:
+      targets:
+        Snatch: all
+        SnatchNetworkExtension: all
+        SnatchCoreTests: [test]
+    test:
+      targets:
+        - SnatchCoreTests
+  SnatchCoreTests:
+    build:
+      targets:
+        SnatchCoreTests: all
+    test:
+      targets:
+        - SnatchCoreTests

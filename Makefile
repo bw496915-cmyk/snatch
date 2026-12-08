@@ -1,0 +1,27 @@
+SCHEME := Snatch
+DERIVED := build/DerivedData
+APP_SRC := $(DERIVED)/Build/Products/Debug/Snatch.app
+APP_DST := /Applications/Snatch.app
+
+.PHONY: generate build test install run clean
+
+generate:
+	xcodegen generate
+
+build: generate
+	xcodebuild -project Snatch.xcodeproj -scheme $(SCHEME) -configuration Debug -derivedDataPath $(DERIVED) -allowProvisioningUpdates -allowProvisioningDeviceRegistration build
+
+test: generate
+	xcodebuild -project Snatch.xcodeproj -scheme SnatchCoreTests -derivedDataPath $(DERIVED) test
+
+install: build
+	@echo "Installing Snatch.app to $(APP_DST) (macOS requires System Extension host apps in /Applications)..."
+	rm -rf "$(APP_DST)"
+	ditto "$(APP_SRC)" "$(APP_DST)"
+	@echo "Installed: $(APP_DST)"
+
+run: install
+	open "$(APP_DST)"
+
+clean:
+	rm -rf build Snatch.xcodeproj

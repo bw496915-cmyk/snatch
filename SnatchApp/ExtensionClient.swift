@@ -1,0 +1,194 @@
+import Foundation
+import os.log
+
+final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
+    private let logger = Logger(subsystem: SharedConstants.appBundleID, category: "xpc-client")
+    private let queue = DispatchQueue(label: "dev.drcmda.snatch.xpcclient")
+    private var connection: NSXPCConnection?
+    private var reconnectScheduled = false
+
+    var onConnectionStateChanged: ((Bool) -> Void)?
+    var onPendingFlowReceived: ((PendingFlow) -> Void)?
+    var onPendingFlowResolved: ((String, String, String) -> Void)?
+    var onConnectionRecorded: ((ConnectionEvent) -> Void)?
+    var onDNSRecorded: ((DNSLogEntry) -> Void)?
+
+    func connect() {
+        queue.async { [weak self] in
+            self?.connectLocked()
+        }
+    }
+
+    func disconnect() {
+        queue.async { [weak self] in
+            self?.connection?.invalidate()
+            self?.connection = nil
+            self?.notifyConnected(false)
+        }
+    }
+
+    private func connectLocked() {
+        connection?.invalidate()
+
+        let conn = NSXPCConnection(machServiceName: SharedConstants.machServiceName, options: .privileged)
+        conn.remoteObjectInterface = NSXPCInterface(with: SnatchExtensionXPCProtocol.self)
+        conn.exportedInterface = NSXPCInterface(with: SnatchHostXPCProtocol.self)
+        conn.exportedObject = self
+
+        conn.invalidationHandler = { [weak self] in
+            self?.queue.async {
+                if self?.connection === conn {
+                    self?.connection = nil
+                }
+                self?.notifyConnected(false)
+                self?.scheduleReconnect()
+            }
+        }
+        conn.interruptionHandler = { [weak self] in
+            self?.logger.warning("XPC connection to System Extension interrupted")
+            self?.queue.async {
+                if self?.connection === conn {
+                    self?.connection?.invalidate()
+                    self?.connection = nil
+                }
+                self?.notifyConnected(false)
+                self?.scheduleReconnect()
+            }
+        }
+
+        self.connection = conn
+        conn.resume()
+
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
+            self?.logger.debug("XPC register failed (extension may not be active yet): \(error.localizedDescription, privacy: .public)")
+            self?.queue.async {
+                if self?.connection === conn {
+                    self?.connection?.invalidate()
+                    self?.connection = nil
+                }
+                self?.notifyConnected(false)
+                self?.scheduleReconnect()
+            }
+        } as? SnatchExtensionXPCProtocol
+
+        proxy?.registerHost { [weak self] ok in
+            self?.logger.info("Registered with System Extension: \(ok)")
+            self?.notifyConnected(ok)
+        }
+    }
+
+    private func scheduleReconnect() {
+        guard !reconnectScheduled else { return }
+        reconnectScheduled = true
+        queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self else { return }
+            self.reconnectScheduled = false
+            guard self.connection == nil else { return }
+            self.connectLocked()
+        }
+    }
+
+    private func notifyConnected(_ connected: Bool) {
+        if let cb = onConnectionStateChanged {
+            DispatchQueue.main.async { cb(connected) }
+        }
+    }
+
+    private func proxy() -> SnatchExtensionXPCProtocol? {
+        connection?.remoteObjectProxyWithErrorHandler { [weak self] error in
+            self?.logger.error("Extension XPC call failed: \(error.localizedDescription, privacy: .public)")
+        } as? SnatchExtensionXPCProtocol
+    }
+
+    // MARK: - Host -> Extension Calls
+
+    func pushConfig(_ config: SnatchConfig, completion: ((Bool) -> Void)? = nil) {
+        guard let data = try? JSONCodec.makeEncoder().encode(config) else {
+            completion?(false)
+            return
+        }
+        queue.async { [weak self] in
+            self?.proxy()?.updateConfig(data) { ok in
+                completion?(ok)
+            }
+        }
+    }
+
+    func pushRules(_ rules: [FirewallRule], completion: ((Bool) -> Void)? = nil) {
+        guard let data = try? JSONCodec.makeEncoder().encode(rules) else {
+            completion?(false)
+            return
+        }
+        queue.async { [weak self] in
+            self?.proxy()?.updateRules(data) { ok in
+                completion?(ok)
+            }
+        }
+    }
+
+    func pushAgentConnected(_ connected: Bool, completion: ((Bool) -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.proxy()?.setAgentConnected(connected) { ok in
+                completion?(ok)
+            }
+        }
+    }
+
+    func sendDecision(_ decision: FlowDecision, completion: ((Bool) -> Void)? = nil) {
+        guard let data = try? JSONCodec.makeEncoder().encode(decision) else {
+            completion?(false)
+            return
+        }
+        queue.async { [weak self] in
+            self?.proxy()?.submitDecision(data) { ok in
+                completion?(ok)
+            }
+        }
+    }
+
+    func fetchSnapshot(completion: @escaping (ExtensionSnapshot?) -> Void) {
+        queue.async { [weak self] in
+            guard let p = self?.proxy() else {
+                completion(nil)
+                return
+            }
+            p.fetchSnapshot { data in
+                guard let data,
+                      let snap = try? JSONCodec.makeDecoder().decode(ExtensionSnapshot.self, from: data) else {
+                    completion(nil)
+                    return
+                }
+                completion(snap)
+            }
+        }
+    }
+
+    // MARK: - SnatchHostXPCProtocol (Extension -> Host Callbacks)
+
+    func didReceivePendingFlow(_ jsonData: Data) {
+        guard let pending = try? JSONCodec.makeDecoder().decode(PendingFlow.self, from: jsonData) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.onPendingFlowReceived?(pending)
+        }
+    }
+
+    func didResolvePendingFlow(_ pendingID: String, action: String, reason: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onPendingFlowResolved?(pendingID, action, reason)
+        }
+    }
+
+    func didRecordConnection(_ jsonData: Data) {
+        guard let event = try? JSONCodec.makeDecoder().decode(ConnectionEvent.self, from: jsonData) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.onConnectionRecorded?(event)
+        }
+    }
+
+    func didRecordDNSQuery(_ jsonData: Data) {
+        guard let entry = try? JSONCodec.makeDecoder().decode(DNSLogEntry.self, from: jsonData) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.onDNSRecorded?(entry)
+        }
+    }
+}

@@ -1,0 +1,330 @@
+import Foundation
+import Network
+import os.log
+
+/// Localhost-only HTTP/1.1 server exposing:
+/// - POST /mcp    : Authenticated Streamable HTTP MCP endpoint
+/// - GET  /events : Authenticated Server-Sent Events stream for Pine
+/// - GET  /health : Unauthenticated minimal liveness check
+final class LocalHTTPServer {
+    private let logger = Logger(subsystem: SharedConstants.appBundleID, category: "http")
+    private let queue = DispatchQueue(label: "dev.drcmda.snatch.http")
+    private let mcpQueue = DispatchQueue(label: "dev.drcmda.snatch.mcp", qos: .userInitiated, attributes: .concurrent)
+    private let countLock = NSLock()
+    private var _sseClientCount = 0
+    private let port: UInt16
+    private let bearerToken: String
+    private let mcpHandler: MCPHandler
+
+    private var listener: NWListener?
+    private var sseClients: [UUID: NWConnection] = [:]
+    private var keepaliveTimer: DispatchSourceTimer?
+
+    var onSSEClientCountChanged: ((Int) -> Void)?
+
+    init(port: UInt16, bearerToken: String, mcpHandler: MCPHandler) {
+        self.port = port
+        self.bearerToken = bearerToken
+        self.mcpHandler = mcpHandler
+    }
+
+    func start() throws {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw NSError(domain: "LocalHTTPServer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid port \(port)"])
+        }
+
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+        params.allowLocalEndpointReuse = true
+
+        let newListener = try NWListener(using: params)
+        newListener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.logger.info("Snatch MCP/SSE server listening on http://127.0.0.1:\(self?.port ?? 0)")
+            case .failed(let error):
+                self?.logger.error("LocalHTTPServer failed: \(error.localizedDescription, privacy: .public)")
+            default:
+                break
+            }
+        }
+        newListener.newConnectionHandler = { [weak self] connection in
+            self?.handleConnection(connection)
+        }
+        newListener.start(queue: queue)
+        self.listener = newListener
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 25, repeating: 25)
+        timer.setEventHandler { [weak self] in
+            self?.broadcastRawSSE(": keepalive\n\n")
+        }
+        timer.resume()
+        self.keepaliveTimer = timer
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.keepaliveTimer?.cancel()
+            self?.keepaliveTimer = nil
+            self?.listener?.cancel()
+            self?.listener = nil
+            for (_, conn) in self?.sseClients ?? [:] {
+                conn.cancel()
+            }
+            self?.sseClients.removeAll()
+            self?.notifyClientCount()
+        }
+    }
+
+    var sseClientCount: Int {
+        countLock.lock()
+        defer { countLock.unlock() }
+        return _sseClientCount
+    }
+
+    func broadcastEvent<T: Encodable>(name: String, id: String? = nil, payload: T) {
+        guard let jsonData = try? JSONCodec.makeEncoder().encode(payload),
+              let jsonString = String(data: jsonData, encoding: .utf8) else {
+            return
+        }
+        var frame = "event: \(name)\n"
+        if let id {
+            frame += "id: \(id)\n"
+        }
+        frame += "data: \(jsonString)\n\n"
+        queue.async { [weak self] in
+            self?.broadcastRawSSE(frame)
+        }
+    }
+
+    private func broadcastRawSSE(_ frame: String) {
+        guard let data = frame.data(using: .utf8), !sseClients.isEmpty else { return }
+        for (clientID, conn) in sseClients {
+            conn.send(content: data, completion: .contentProcessed { [weak self] error in
+                if error != nil {
+                    self?.removeSSEClient(id: clientID)
+                }
+            })
+        }
+    }
+
+    private func removeSSEClient(id: UUID) {
+        if let conn = sseClients.removeValue(forKey: id) {
+            conn.cancel()
+            notifyClientCount()
+        }
+    }
+
+    private func notifyClientCount() {
+        let count = sseClients.count
+        countLock.lock()
+        _sseClientCount = count
+        countLock.unlock()
+        if let cb = onSSEClientCountChanged {
+            DispatchQueue.main.async { cb(count) }
+        }
+    }
+
+    // MARK: - HTTP Connection Framing
+
+    private func handleConnection(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        readHTTPRequest(from: connection, buffer: Data())
+    }
+
+    private func readHTTPRequest(from connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] chunk, _, isComplete, error in
+            guard let self else { return }
+            if error != nil {
+                connection.cancel()
+                return
+            }
+
+            var accumulated = buffer
+            if let chunk {
+                accumulated.append(chunk)
+            }
+
+            if accumulated.count > 4 * 1024 * 1024 {
+                self.sendResponse(connection, status: "413 Payload Too Large", contentType: "text/plain", body: Data("Payload too large".utf8))
+                return
+            }
+
+            if let headerRange = accumulated.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = accumulated[..<headerRange.lowerBound]
+                guard let headerText = String(data: headerData, encoding: .utf8) else {
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "text/plain", body: Data("Bad headers".utf8))
+                    return
+                }
+
+                let lines = headerText.components(separatedBy: "\r\n")
+                guard let requestLine = lines.first else {
+                    connection.cancel()
+                    return
+                }
+                let parts = requestLine.split(separator: " ")
+                guard parts.count >= 2 else {
+                    self.sendResponse(connection, status: "400 Bad Request", contentType: "text/plain", body: Data("Malformed request line".utf8))
+                    return
+                }
+
+                let method = String(parts[0]).uppercased()
+                let rawPath = String(parts[1])
+                let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        headers[key] = val
+                    }
+                }
+
+                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                let bodyStart = headerRange.upperBound
+                let availableBody = accumulated.count - bodyStart
+
+                if availableBody < contentLength {
+                    if isComplete {
+                        connection.cancel()
+                        return
+                    }
+                    self.readHTTPRequest(from: connection, buffer: accumulated)
+                    return
+                }
+
+                let body = Data(accumulated[bodyStart..<(bodyStart + contentLength)])
+                self.routeRequest(connection: connection, method: method, path: path, headers: headers, body: body)
+                return
+            }
+
+            if isComplete {
+                connection.cancel()
+            } else {
+                self.readHTTPRequest(from: connection, buffer: accumulated)
+            }
+        }
+    }
+
+    private func routeRequest(
+        connection: NWConnection,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data
+    ) {
+        if method == "GET" && path == "/health" {
+            let payload = Data("{\"ok\":true,\"service\":\"snatch\"}\n".utf8)
+            sendResponse(connection, status: "200 OK", contentType: "application/json", body: payload)
+            return
+        }
+
+        guard isAuthorized(headers: headers) else {
+            let payload = Data("{\"error\":\"unauthorized\"}\n".utf8)
+            sendResponse(connection, status: "401 Unauthorized", contentType: "application/json", body: payload)
+            return
+        }
+
+        if method == "POST" && path == "/mcp" {
+            mcpQueue.async { [weak self] in
+                guard let self else { return }
+                let responseData = self.mcpHandler.handleJSONRPC(body)
+                self.queue.async {
+                    if let responseData {
+                        self.sendResponse(connection, status: "200 OK", contentType: "application/json", body: responseData)
+                    } else {
+                        self.sendResponse(connection, status: "202 Accepted", contentType: "application/json", body: Data())
+                    }
+                }
+            }
+            return
+        }
+
+        if method == "GET" && path == "/events" {
+            openSSEStream(connection)
+            return
+        }
+
+        let payload = Data("{\"error\":\"not_found\"}\n".utf8)
+        sendResponse(connection, status: "404 Not Found", contentType: "application/json", body: payload)
+    }
+
+    private func openSSEStream(_ connection: NWConnection) {
+        let clientID = UUID()
+        let header = """
+        HTTP/1.1 200 OK\r
+        Content-Type: text/event-stream\r
+        Cache-Control: no-cache\r
+        Connection: keep-alive\r
+        X-Accel-Buffering: no\r
+        \r
+        : snatch-connected\n\n
+        """
+        sseClients[clientID] = connection
+        notifyClientCount()
+
+        connection.stateUpdateHandler = { [weak self] state in
+            if case .failed = state {
+                self?.removeSSEClient(id: clientID)
+            } else if case .cancelled = state {
+                self?.removeSSEClient(id: clientID)
+            }
+        }
+
+        connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                self?.removeSSEClient(id: clientID)
+                return
+            }
+            // Monitor for client disconnect
+            self?.monitorSSEDisconnect(connection: connection, clientID: clientID)
+        })
+    }
+
+    private func monitorSSEDisconnect(connection: NWConnection, clientID: UUID) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
+            if isComplete || error != nil {
+                self?.removeSSEClient(id: clientID)
+            } else {
+                self?.monitorSSEDisconnect(connection: connection, clientID: clientID)
+            }
+        }
+    }
+
+    private func sendResponse(_ connection: NWConnection, status: String, contentType: String, body: Data) {
+        let headers = """
+        HTTP/1.1 \(status)\r
+        Content-Type: \(contentType)\r
+        Content-Length: \(body.count)\r
+        Connection: close\r
+        \r\n
+        """
+        var response = Data(headers.utf8)
+        response.append(body)
+        connection.send(content: response, completion: .contentProcessed { _ in
+            connection.cancel()
+        })
+    }
+
+    private func isAuthorized(headers: [String: String]) -> Bool {
+        guard let auth = headers["authorization"],
+              auth.lowercased().hasPrefix("bearer ") else {
+            return false
+        }
+        let provided = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+        return constantTimeEquals(provided, bearerToken)
+    }
+
+    private func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count {
+            diff |= ab[i] ^ bb[i]
+        }
+        return diff == 0
+    }
+}

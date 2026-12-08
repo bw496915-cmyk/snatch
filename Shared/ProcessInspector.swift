@@ -1,0 +1,245 @@
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+public enum ProcessInspector {
+    private static let csPlatformBinary: UInt32 = 0x0400_0000
+    private static let csAdHoc: UInt32 = 0x0000_0002
+
+    /// Resolves an audit token (from NEFilterFlow or NEAppProxyFlow) into a rich ProcessIdentity.
+    public static func inspect(auditTokenData: Data?, responsibleTokenData: Data? = nil) -> ProcessIdentity {
+        guard let tokenData = auditTokenData,
+              tokenData.count == MemoryLayout<audit_token_t>.size else {
+            return ProcessIdentity(pid: -1, path: "<unknown>", name: "unknown")
+        }
+
+        let token: audit_token_t = tokenData.withUnsafeBytes { raw in
+            raw.load(as: audit_token_t.self)
+        }
+        let pid = audit_token_to_pid(token)
+        let path = pathForPID(pid) ?? "<pid:\(pid)>"
+        let name = URL(fileURLWithPath: path).lastPathComponent
+
+        let parentPID = parentPIDForPID(pid)
+        let parentPath = parentPID.flatMap { pathForPID($0) }
+        let parentName = parentPath.map { URL(fileURLWithPath: $0).lastPathComponent }
+
+        var responsiblePath: String?
+        if let respData = responsibleTokenData,
+           respData != tokenData,
+           respData.count == MemoryLayout<audit_token_t>.size {
+            let respToken: audit_token_t = respData.withUnsafeBytes { $0.load(as: audit_token_t.self) }
+            let respPID = audit_token_to_pid(respToken)
+            responsiblePath = pathForPID(respPID)
+        }
+
+        let codeSign = signingInfo(forAuditTokenData: tokenData)
+        let cmdLine = commandLineForPID(pid)
+
+        return ProcessIdentity(
+            pid: pid,
+            path: path,
+            name: name,
+            bundleID: codeSign.bundleID,
+            signingID: codeSign.signingID,
+            teamID: codeSign.teamID,
+            isPlatformBinary: codeSign.isPlatformBinary,
+            isAdHocSigned: codeSign.isAdHocSigned,
+            parentPID: parentPID,
+            parentPath: parentPath,
+            parentName: parentName,
+            responsiblePath: responsiblePath,
+            commandLine: cmdLine
+        )
+    }
+
+    /// Inspects a binary file on disk for the `snatch_inspect_process` MCP tool.
+    public static func inspectBinaryOnDisk(path: String) -> BinaryInspectionResult {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path) else {
+            return BinaryInspectionResult(path: path, exists: false, error: "File does not exist")
+        }
+
+        let url = URL(fileURLWithPath: path)
+        let sha256 = computeSHA256(url: url)
+
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode)
+        guard createStatus == errSecSuccess, let code = staticCode else {
+            return BinaryInspectionResult(
+                path: path,
+                exists: true,
+                sha256: sha256,
+                error: "SecStaticCodeCreateWithPath failed: \(createStatus)"
+            )
+        }
+
+        let validSig = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: 0), nil) == errSecSuccess
+
+        var infoCF: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(code, flags, &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return BinaryInspectionResult(
+                path: path,
+                exists: true,
+                validSignature: validSig,
+                sha256: sha256
+            )
+        }
+
+        let parsed = parseSigningDictionary(info)
+        var entitlementKeys: [String] = []
+        if let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] {
+            entitlementKeys = entitlements.keys.sorted()
+        }
+
+        return BinaryInspectionResult(
+            path: path,
+            exists: true,
+            signingID: parsed.signingID,
+            teamID: parsed.teamID,
+            bundleID: parsed.bundleID,
+            isPlatformBinary: parsed.isPlatformBinary,
+            isAdHocSigned: parsed.isAdHocSigned,
+            validSignature: validSig,
+            sha256: sha256,
+            entitlementKeys: entitlementKeys
+        )
+    }
+
+    // MARK: - Helpers
+
+    private struct SigningSummary {
+        var signingID: String?
+        var teamID: String?
+        var bundleID: String?
+        var isPlatformBinary = false
+        var isAdHocSigned = false
+    }
+
+    private static func signingInfo(forAuditTokenData tokenData: Data) -> SigningSummary {
+        let attributes: [String: Any] = [kSecGuestAttributeAudit as String: tokenData]
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &code) == errSecSuccess,
+              let guestCode = code else {
+            return SigningSummary()
+        }
+
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(guestCode, [], &staticCode) == errSecSuccess,
+              let resolvedStaticCode = staticCode else {
+            return SigningSummary()
+        }
+
+        var infoCF: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSDynamicInformation)
+        guard SecCodeCopySigningInformation(resolvedStaticCode, flags, &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return SigningSummary()
+        }
+        return parseSigningDictionary(info)
+    }
+
+    private static func parseSigningDictionary(_ info: [String: Any]) -> SigningSummary {
+        var result = SigningSummary()
+        result.signingID = info[kSecCodeInfoIdentifier as String] as? String
+        result.teamID = info[kSecCodeInfoTeamIdentifier as String] as? String
+
+        if let plist = info[kSecCodeInfoPList as String] as? [String: Any] {
+            result.bundleID = plist[kCFBundleIdentifierKey as String] as? String
+        }
+        if let rawFlags = info[kSecCodeInfoFlags as String] as? UInt32 {
+            result.isAdHocSigned = (rawFlags & csAdHoc) != 0
+        }
+        if let statusFlags = info[kSecCodeInfoStatus as String] as? UInt32 {
+            result.isPlatformBinary = (statusFlags & csPlatformBinary) != 0
+        }
+        // Fallback check for Apple binaries inspected statically on disk
+        if !result.isPlatformBinary,
+           result.teamID == nil,
+           let signingID = result.signingID,
+           signingID.hasPrefix("com.apple.") {
+            if let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], !certs.isEmpty {
+                result.isPlatformBinary = true
+            }
+        }
+        return result
+    }
+
+    public static func pathForPID(_ pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(cString: buffer)
+    }
+
+    private static func parentPIDForPID(_ pid: Int32) -> Int32? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard ret == size, info.pbi_ppid > 0 else { return nil }
+        return Int32(info.pbi_ppid)
+    }
+
+    /// Reads argv via KERN_PROCARGS2 (clipped to 512 chars) so interpreters like node/python
+    /// can be identified accurately (and Pine's own daemon is never deadlocked).
+    public static func commandLineForPID(_ pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: size_t = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
+            return nil
+        }
+        let cappedSize = min(size, 16_384)
+        var buffer = [UInt8](repeating: 0, count: cappedSize)
+        var outSize = cappedSize
+        guard sysctl(&mib, 3, &buffer, &outSize, nil, 0) == 0, outSize > MemoryLayout<Int32>.size else {
+            return nil
+        }
+
+        let argc: Int32 = buffer.withUnsafeBytes { $0.load(as: Int32.self) }
+        guard argc > 0 && argc < 256 else { return nil }
+
+        var idx = MemoryLayout<Int32>.size
+        // Skip exec_path
+        while idx < outSize && buffer[idx] != 0 { idx += 1 }
+        // Skip trailing NUL padding after exec_path
+        while idx < outSize && buffer[idx] == 0 { idx += 1 }
+
+        var args: [String] = []
+        args.reserveCapacity(Int(min(argc, 16)))
+        var totalChars = 0
+
+        for _ in 0..<argc {
+            guard idx < outSize else { break }
+            let start = idx
+            while idx < outSize && buffer[idx] != 0 { idx += 1 }
+            if idx > start, let arg = String(bytes: buffer[start..<idx], encoding: .utf8) {
+                args.append(arg)
+                totalChars += arg.count + 1
+                if totalChars >= 512 { break }
+            }
+            idx += 1
+        }
+
+        guard !args.isEmpty else { return nil }
+        let joined = args.joined(separator: " ")
+        return joined.count > 512 ? String(joined.prefix(512)) : joined
+    }
+
+    private static func computeSHA256(url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 65_536)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}

@@ -1,0 +1,329 @@
+import Foundation
+import XCTest
+
+final class SnatchCoreTests: XCTestCase {
+    // MARK: - TLS SNI Parser
+
+    func testTLSSNIExtraction() {
+        let host = "api.anthropic.com"
+        let hostBytes = Array(host.utf8)
+
+        // Build server_name extension (0x0000)
+        var sniExt = [UInt8]()
+        let listLen = 1 + 2 + hostBytes.count
+        let extLen = 2 + listLen
+        sniExt += [0x00, 0x00] // ext type server_name
+        sniExt += [UInt8(extLen >> 8), UInt8(extLen & 0xFF)]
+        sniExt += [UInt8(listLen >> 8), UInt8(listLen & 0xFF)]
+        sniExt += [0x00] // host_name type
+        sniExt += [UInt8(hostBytes.count >> 8), UInt8(hostBytes.count & 0xFF)]
+        sniExt += hostBytes
+
+        // Build ClientHello body
+        var body = [UInt8]()
+        body += [0x03, 0x03] // TLS 1.2
+        body += [UInt8](repeating: 0xAA, count: 32) // random
+        body += [0x00] // session id len = 0
+        body += [0x00, 0x02, 0x13, 0x01] // cipher suites
+        body += [0x01, 0x00] // compression methods
+        body += [UInt8(sniExt.count >> 8), UInt8(sniExt.count & 0xFF)]
+        body += sniExt
+
+        var handshake = [UInt8]()
+        handshake += [0x01] // ClientHello
+        handshake += [UInt8((body.count >> 16) & 0xFF), UInt8((body.count >> 8) & 0xFF), UInt8(body.count & 0xFF)]
+        handshake += body
+
+        var record = [UInt8]()
+        record += [0x16, 0x03, 0x01]
+        record += [UInt8((handshake.count >> 8) & 0xFF), UInt8(handshake.count & 0xFF)]
+        record += handshake
+
+        XCTAssertEqual(TLSSNIParser.extractSNI(from: Data(record)), "api.anthropic.com")
+        XCTAssertNil(TLSSNIParser.extractSNI(from: Data([0x16, 0x03, 0x01])))
+        XCTAssertNil(TLSSNIParser.extractSNI(from: Data("not tls".utf8)))
+    }
+
+    // MARK: - HTTP Host Header Parser
+
+    func testHTTPHostExtraction() {
+        let req = "GET /v1/models HTTP/1.1\r\nHost: API.Example.COM:8080\r\nUser-Agent: curl/8.0\r\n\r\n"
+        XCTAssertEqual(HTTPHostParser.extractHost(from: Data(req.utf8)), "api.example.com")
+
+        let ipv6Req = "POST /api HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
+        XCTAssertEqual(HTTPHostParser.extractHost(from: Data(ipv6Req.utf8)), "2001:db8::1")
+
+        XCTAssertNil(HTTPHostParser.extractHost(from: Data("SSH-2.0-OpenSSH_9.0\r\n".utf8)))
+    }
+
+    // MARK: - DNS Wire Parser & Synthesizer
+
+    func testDNSQuestionAndBlockSynthesis() {
+        // Minimal DNS query for "telemetry.example.com" type A (1), class IN (1), TXID 0x1234
+        let queryBytes: [UInt8] = [
+            0x12, 0x34, // TXID
+            0x01, 0x00, // RD=1
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // QDCOUNT=1
+            9, 0x74, 0x65, 0x6c, 0x65, 0x6d, 0x65, 0x74, 0x72, 0x79, // "telemetry"
+            7, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, // "example"
+            3, 0x63, 0x6f, 0x6d, // "com"
+            0x00, // root
+            0x00, 0x01, // QTYPE = A
+            0x00, 0x01  // QCLASS = IN
+        ]
+        let query = Data(queryBytes)
+
+        let question = DNSWireParser.parseQuestion(from: query)
+        XCTAssertEqual(question?.txID, 0x1234)
+        XCTAssertEqual(question?.domain, "telemetry.example.com")
+        XCTAssertEqual(question?.qtypeName, "A")
+
+        let blocked = DNSWireParser.synthesizeBlockedResponse(for: query)
+        XCTAssertNotNil(blocked)
+        let respBytes = [UInt8](blocked!)
+        XCTAssertEqual(respBytes[0], 0x12)
+        XCTAssertEqual(respBytes[1], 0x34)
+        XCTAssertEqual(respBytes[2] & 0x80, 0x80) // QR=1
+        XCTAssertEqual(respBytes[3] & 0x0F, 0x03) // NXDOMAIN
+    }
+
+    func testDNSAnswerParsing() {
+        // DNS response for "a.co" -> A 93.184.216.34 (TTL 300) using compression pointer 0xC0 0x0C
+        let responseBytes: [UInt8] = [
+            0xAB, 0xCD, // TXID
+            0x81, 0x80, // Standard response
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x01, // ANCOUNT = 1
+            0x00, 0x00, 0x00, 0x00,
+            1, 0x61, 2, 0x63, 0x6f, 0x00, // "a.co" at offset 12
+            0x00, 0x01, 0x00, 0x01, // QTYPE=A, QCLASS=IN
+            // Answer RR:
+            0xC0, 0x0C, // Pointer to offset 12 ("a.co")
+            0x00, 0x01, // TYPE A
+            0x00, 0x01, // CLASS IN
+            0x00, 0x00, 0x01, 0x2C, // TTL 300
+            0x00, 0x04, // RDLENGTH 4
+            93, 184, 216, 34
+        ]
+        let answers = DNSWireParser.parseAnswerIPs(from: Data(responseBytes))
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.first?.domain, "a.co")
+        XCTAssertEqual(answers.first?.ip, "93.184.216.34")
+        XCTAssertEqual(answers.first?.ttl, 300)
+    }
+
+    // MARK: - RuleEngine & Guardrails
+
+    func testRuleSpecificityAndDenyTieBreaker() {
+        let proc = ProcessIdentity(
+            pid: 42,
+            path: "/usr/local/bin/mytool",
+            name: "mytool",
+            signingID: "com.example.mytool",
+            teamID: "TEAM123456"
+        )
+        let allowWildcard = FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(signingID: "com.example.mytool"),
+            host: HostMatcher(domain: "*.example.com")
+        )
+        let denyExact = FirewallRule(
+            action: .deny,
+            process: ProcessMatcher(signingID: "com.example.mytool"),
+            host: HostMatcher(domain: "telemetry.example.com")
+        )
+
+        let cfg = SnatchConfig(mode: .askPine, allowApplePlatformBinaries: false)
+
+        let eval1 = RuleEngine.evaluate(
+            process: proc,
+            remoteIP: "1.2.3.4",
+            remoteHostname: "api.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            rules: [allowWildcard, denyExact],
+            config: cfg
+        )
+        XCTAssertEqual(eval1?.action, .allow)
+
+        let eval2 = RuleEngine.evaluate(
+            process: proc,
+            remoteIP: "1.2.3.4",
+            remoteHostname: "telemetry.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            rules: [allowWildcard, denyExact],
+            config: cfg
+        )
+        XCTAssertEqual(eval2?.action, .deny)
+    }
+
+    func testCIDRAndLoopback() {
+        XCTAssertTrue(RuleEngine.ipMatchesCIDR("10.42.1.9", cidr: "10.0.0.0/8"))
+        XCTAssertFalse(RuleEngine.ipMatchesCIDR("11.0.0.1", cidr: "10.0.0.0/8"))
+        XCTAssertTrue(RuleEngine.isLoopbackIP("127.0.0.1"))
+        XCTAssertTrue(RuleEngine.isLoopbackIP("::1"))
+        XCTAssertTrue(RuleEngine.isDomainBlocked("ads.tracker.net", blocklist: ["*.tracker.net"]))
+        XCTAssertTrue(RuleEngine.isDomainBlocked("tracker.net", blocklist: ["*.tracker.net"]))
+        XCTAssertFalse(RuleEngine.isDomainBlocked("nottracker.net", blocklist: ["*.tracker.net"]))
+    }
+
+    func testMCPGuardrails() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let store = RuleStore(directory: tmpDir)
+
+        // 1. MCP cannot add global allow-all rule
+        let globalAllow = FirewallRule(action: .allow, process: ProcessMatcher(), host: HostMatcher())
+        XCTAssertThrowsError(try store.addRule(globalAllow, viaMCP: true)) { error in
+            XCTAssertEqual(error as? GuardrailError, .wildcardAllowAllForbidden)
+        }
+
+        // 2. MCP cannot switch to allow_all bypass
+        XCTAssertThrowsError(try store.setMode(.allowAll, viaMCP: true)) { error in
+            XCTAssertEqual(error as? GuardrailError, .mcpModeForbidden(.allowAll))
+        }
+
+        // 3. MCP cannot delete an immutable anti-deadlock rule
+        let immutableID = RuleStore.defaultImmutableRules().first!.id
+        XCTAssertThrowsError(try store.removeRule(id: immutableID, viaMCP: true)) { error in
+            XCTAssertEqual(error as? GuardrailError, .immutableRuleProtected)
+        }
+
+        // 4. Scoped MCP rule succeeds
+        let scoped = FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(signingID: "com.example.cli"),
+            host: HostMatcher(domain: "api.github.com", port: 443)
+        )
+        _ = try store.addRule(scoped, viaMCP: true)
+        XCTAssertTrue(store.allRules().contains(where: { $0.id == scoped.id }))
+    }
+
+    // MARK: - MCP JSON-RPC Protocol
+
+    func testMCPInitializeAndToolsList() throws {
+        let handler = MCPHandler(delegate: nil)
+
+        let initReq = Data(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.utf8)
+        let initRespData = try XCTUnwrap(handler.handleJSONRPC(initReq))
+        let initResp = try XCTUnwrap(JSONSerialization.jsonObject(with: initRespData) as? [String: Any])
+        let initResult = try XCTUnwrap(initResp["result"] as? [String: Any])
+        let serverInfo = try XCTUnwrap(initResult["serverInfo"] as? [String: Any])
+        XCTAssertEqual(serverInfo["name"] as? String, "snatch")
+
+        let listReq = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8)
+        let listRespData = try XCTUnwrap(handler.handleJSONRPC(listReq))
+        let listResp = try XCTUnwrap(JSONSerialization.jsonObject(with: listRespData) as? [String: Any])
+        let listResult = try XCTUnwrap(listResp["result"] as? [String: Any])
+        let tools = try XCTUnwrap(listResult["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.count, 14)
+
+        // Notification returns nil (no JSON-RPC response)
+        let notifReq = Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8)
+        XCTAssertNil(handler.handleJSONRPC(notifReq))
+    }
+
+    func testSmartGuardRiskClassifier() {
+        // 1. Signed Tailscale VPN extension -> Tier 2 (no pause)
+        let tailscale = ProcessIdentity(
+            pid: 100,
+            path: "/Applications/Tailscale.app/Contents/PlugIns/IPNExtension.appex/Contents/MacOS/IPNExtension",
+            name: "IPNExtension",
+            signingID: "io.tailscale.ipn.macos.network-extension",
+            teamID: "W5364U7YZB"
+        )
+        XCTAssertNil(RuleEngine.smartGuardSuspicionReason(process: tailscale, remoteIP: "198.51.100.1", remoteHostname: nil, remotePort: 41641))
+
+        // 2. Signed app in /Applications on 443 -> Tier 2 (no pause)
+        let whatsapp = ProcessIdentity(
+            pid: 101,
+            path: "/Applications/WhatsApp.app/Contents/MacOS/WhatsApp",
+            name: "WhatsApp",
+            signingID: "net.whatsapp.WhatsApp",
+            teamID: "57T9237FN3"
+        )
+        XCTAssertNil(RuleEngine.smartGuardSuspicionReason(process: whatsapp, remoteIP: "157.240.1.1", remoteHostname: "g.whatsapp.net", remotePort: 443))
+
+        // 3. Unsigned binary -> Tier 3 (pause & ask Pine)
+        let unsignedBin = ProcessIdentity(
+            pid: 102,
+            path: "/usr/local/bin/sketchy",
+            name: "sketchy",
+            isAdHocSigned: true
+        )
+        XCTAssertEqual(
+            RuleEngine.smartGuardSuspicionReason(process: unsignedBin, remoteIP: "203.0.113.5", remoteHostname: "c2.bad.test", remotePort: 443),
+            "unsigned_or_adhoc"
+        )
+
+        // 4. Shell / curl script -> Tier 3 (pause & ask Pine)
+        let curlProc = ProcessIdentity(
+            pid: 103,
+            path: "/usr/bin/curl",
+            name: "curl",
+            signingID: "com.apple.curl",
+            isPlatformBinary: true
+        )
+        XCTAssertEqual(
+            RuleEngine.smartGuardSuspicionReason(process: curlProc, remoteIP: "203.0.113.5", remoteHostname: "evil.test", remotePort: 443),
+            "script_or_shell"
+        )
+
+        // 5. Binary in /tmp -> Tier 3 (pause & ask Pine)
+        let tmpBin = ProcessIdentity(
+            pid: 104,
+            path: "/tmp/dropper",
+            name: "dropper",
+            signingID: "com.fake.dropper",
+            teamID: "TEAM123456"
+        )
+        XCTAssertEqual(
+            RuleEngine.smartGuardSuspicionReason(process: tmpBin, remoteIP: "203.0.113.5", remoteHostname: "example.com", remotePort: 443),
+            "suspicious_path"
+        )
+
+        // 6. Private LAN / Tailscale CGNAT -> Tier 2 (never pauses)
+        XCTAssertNil(RuleEngine.smartGuardSuspicionReason(process: tmpBin, remoteIP: "192.168.1.5", remoteHostname: nil, remotePort: 8080))
+        XCTAssertNil(RuleEngine.smartGuardSuspicionReason(process: tmpBin, remoteIP: "100.80.1.2", remoteHostname: nil, remotePort: 22))
+    }
+
+    func testPineControlPlaneAntiDeadlock() {
+        let pineNode = ProcessIdentity(
+            pid: 999,
+            path: "/opt/homebrew/Cellar/node/26.7.0/bin/node",
+            name: "node",
+            commandLine: "/opt/homebrew/bin/node /Users/alice/dev/pine/bin/pine.js service"
+        )
+        let randomNode = ProcessIdentity(
+            pid: 1000,
+            path: "/opt/homebrew/Cellar/node/26.7.0/bin/node",
+            name: "node",
+            commandLine: "node /tmp/unknown-script.js"
+        )
+        let cfg = SnatchConfig(mode: .askPine, allowApplePlatformBinaries: false)
+
+        let pineEval = RuleEngine.evaluate(
+            process: pineNode,
+            remoteIP: "142.250.185.10",
+            remoteHostname: "api.anthropic.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            rules: [],
+            config: cfg
+        )
+        XCTAssertEqual(pineEval?.action, .allow)
+        XCTAssertEqual(pineEval?.reason, "pine_control_plane")
+
+        let randomEval = RuleEngine.evaluate(
+            process: randomNode,
+            remoteIP: "142.250.185.10",
+            remoteHostname: "evil.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            rules: [],
+            config: cfg
+        )
+        XCTAssertNil(randomEval)
+    }
+}

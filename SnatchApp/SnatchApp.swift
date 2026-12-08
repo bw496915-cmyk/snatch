@@ -1,0 +1,622 @@
+import AppKit
+import Combine
+import Foundation
+import SwiftUI
+
+final class AppController: ObservableObject, SnatchControlDelegate {
+    let ruleStore: RuleStore
+    let extensionManager: SystemExtensionManager
+    let extensionClient: ExtensionClient
+    let mcpHandler: MCPHandler
+    let httpServer: LocalHTTPServer
+
+    @Published var config: SnatchConfig
+    @Published var rules: [FirewallRule]
+    @Published var pendingFlows: [PendingFlow] = []
+    @Published var recentConnections: [ConnectionEvent] = []
+    @Published var recentDNS: [DNSLogEntry] = []
+    @Published var stats = ExtensionStats()
+    @Published var xpcConnected = false
+    @Published var sseClientCount = 0
+    @Published var serverError: String?
+
+    private let stateLock = NSLock()
+    private let batchQueue = DispatchQueue(label: "dev.drcmda.snatch.batch")
+    private var batchWorkItem: DispatchWorkItem?
+    private var lastBatchSentAt: Date = .distantPast
+    private var seenAuditPairs = Set<String>()
+    private var pendingAuditItems: [[String: String]] = []
+    private var auditDigestTimer: Timer?
+    private var refreshTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
+
+    init() {
+        let store = RuleStore()
+        self.ruleStore = store
+        self.config = store.currentConfig()
+        self.rules = store.allRules()
+        self.extensionManager = SystemExtensionManager()
+        self.extensionClient = ExtensionClient()
+        self.mcpHandler = MCPHandler()
+        self.httpServer = LocalHTTPServer(
+            port: store.currentConfig().mcpPort,
+            bearerToken: store.bearerToken,
+            mcpHandler: mcpHandler
+        )
+
+        self.mcpHandler.delegate = self
+
+        // Forward extensionManager updates so SwiftUI menu bar re-renders cleanly
+        extensionManager.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        if CommandLine.arguments.contains("--uninstall") {
+            extensionManager.deactivateSystemExtension {
+                NSApplication.shared.terminate(nil)
+            }
+            return
+        }
+
+        wireCallbacks()
+        startServices()
+    }
+
+    private func wireCallbacks() {
+        extensionManager.onExtensionActivated = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                self?.extensionClient.connect()
+                self?.syncExtensionState()
+            }
+        }
+
+        extensionClient.onConnectionStateChanged = { [weak self] connected in
+            guard let self else { return }
+            self.xpcConnected = connected
+            if connected {
+                self.syncExtensionState()
+                self.extensionClient.pushAgentConnected(self.sseClientCount > 0)
+                self.refreshSnapshot()
+            }
+        }
+
+        extensionClient.onPendingFlowReceived = { [weak self] pending in
+            guard let self else { return }
+            self.stateLock.lock()
+            if !self.pendingFlows.contains(where: { $0.id == pending.id }) {
+                self.pendingFlows.append(pending)
+            }
+            self.stateLock.unlock()
+            self.schedulePendingBatchBroadcast()
+        }
+
+        extensionClient.onPendingFlowResolved = { [weak self] pendingID, action, reason in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.pendingFlows.removeAll { $0.id == pendingID }
+            self.stateLock.unlock()
+            struct ResolvedPayload: Encodable {
+                let id: String
+                let action: String
+                let reason: String
+            }
+            self.httpServer.broadcastEvent(
+                name: "flow_resolved",
+                id: pendingID,
+                payload: ResolvedPayload(id: pendingID, action: action, reason: reason)
+            )
+        }
+
+        extensionClient.onConnectionRecorded = { [weak self] event in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.recentConnections.append(event)
+            if self.recentConnections.count > SharedConstants.maxConnectionLogEntries {
+                self.recentConnections.removeFirst(self.recentConnections.count - SharedConstants.maxConnectionLogEntries)
+            }
+            if event.action.contains("allowed") {
+                self.stats.totalAllowed += 1
+            } else {
+                self.stats.totalDenied += 1
+            }
+            if event.reason == "smart_guard_tier2_audit" {
+                let targetHost = event.remoteHostname.map { RuleEngine.registrableDomain(for: $0) } ?? event.remoteIP
+                let key = "\(event.process.stableKey)|\(targetHost)"
+                if !self.seenAuditPairs.contains(key) {
+                    if self.seenAuditPairs.count > 4000 {
+                        self.seenAuditPairs.removeAll()
+                    }
+                    self.seenAuditPairs.insert(key)
+                    if self.pendingAuditItems.count < 25 {
+                        self.pendingAuditItems.append([
+                            "proc": event.process.name,
+                            "sig": event.process.signingID ?? "",
+                            "team": event.process.teamID ?? "",
+                            "path": event.process.path,
+                            "host": event.remoteHostname ?? event.remoteIP,
+                            "base_domain": targetHost,
+                            "port": String(event.remotePort)
+                        ])
+                    }
+                }
+            }
+            self.stateLock.unlock()
+        }
+
+        extensionClient.onDNSRecorded = { [weak self] entry in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.recentDNS.append(entry)
+            if self.recentDNS.count > SharedConstants.maxDNSLogEntries {
+                self.recentDNS.removeFirst(self.recentDNS.count - SharedConstants.maxDNSLogEntries)
+            }
+            self.stats.totalDNSQueries += 1
+            if entry.action == "blocked" {
+                self.stats.totalDNSBlocked += 1
+                self.httpServer.broadcastEvent(name: "dns_blocked", id: entry.id.uuidString, payload: entry)
+            }
+            self.stateLock.unlock()
+        }
+
+        httpServer.onSSEClientCountChanged = { [weak self] count in
+            guard let self else { return }
+            self.sseClientCount = count
+            self.extensionClient.pushAgentConnected(count > 0)
+            if count > 0 {
+                self.schedulePendingBatchBroadcast()
+            }
+        }
+    }
+
+    /// Coalesces bursts of pending flows into a single compact SSE `pending_batch` event
+    /// (debounced 600ms, max 1 every 2s) so Pine never gets flooded.
+    private func schedulePendingBatchBroadcast() {
+        batchQueue.async { [weak self] in
+            guard let self else { return }
+            self.batchWorkItem?.cancel()
+            let elapsed = Date().timeIntervalSince(self.lastBatchSentAt)
+            let delay = max(0.6, 2.0 - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.stateLock.lock()
+                let snapshot = self.pendingFlows
+                self.stateLock.unlock()
+                guard !snapshot.isEmpty, self.httpServer.sseClientCount > 0 else { return }
+
+                struct CompactFlow: Encodable {
+                    let id: String
+                    let proc: String
+                    let sig: String?
+                    let team: String?
+                    let path: String
+                    let cmd: String?
+                    let parent: String?
+                    let target: String
+                    let ip: String
+                    let proto: String
+                    let count: Int
+                    let extraTargets: [String]?
+                    let expiresInSec: Int
+                }
+                struct BatchPayload: Encodable {
+                    let pending_count: Int
+                    let flows: [CompactFlow]
+                }
+
+                let now = Date()
+                let compact = snapshot.prefix(8).map { f in
+                    CompactFlow(
+                        id: f.id,
+                        proc: f.process.name,
+                        sig: f.process.signingID,
+                        team: f.process.teamID,
+                        path: f.process.path,
+                        cmd: f.process.commandLine.map { String($0.prefix(120)) },
+                        parent: f.process.parentName,
+                        target: f.displayTarget,
+                        ip: f.remoteIP,
+                        proto: f.networkProtocol,
+                        count: f.flowCount,
+                        extraTargets: f.additionalTargets,
+                        expiresInSec: max(0, Int(f.expiresAt.timeIntervalSince(now)))
+                    )
+                }
+                self.lastBatchSentAt = Date()
+                let batchID = "batch-\(Int(self.lastBatchSentAt.timeIntervalSince1970 * 1000))"
+                self.httpServer.broadcastEvent(
+                    name: "pending_batch",
+                    id: batchID,
+                    payload: BatchPayload(pending_count: snapshot.count, flows: compact)
+                )
+            }
+            self.batchWorkItem = work
+            self.batchQueue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    private func startServices() {
+        do {
+            try httpServer.start()
+        } catch {
+            serverError = error.localizedDescription
+        }
+        extensionClient.connect()
+        extensionManager.refreshProviderStates(autoUpgradeIfInstalled: true)
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.refreshSnapshot()
+        }
+        auditDigestTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
+            self?.flushAuditDigest()
+        }
+    }
+
+    private func flushAuditDigest() {
+        guard httpServer.sseClientCount > 0 else { return }
+        stateLock.lock()
+        let items = pendingAuditItems
+        pendingAuditItems.removeAll()
+        stateLock.unlock()
+        guard !items.isEmpty else { return }
+
+        struct DigestPayload: Encodable {
+            let count: Int
+            let new_activity: [[String: String]]
+        }
+        httpServer.broadcastEvent(
+            name: "audit_digest",
+            id: "audit-\(Int(Date().timeIntervalSince1970))",
+            payload: DigestPayload(count: items.count, new_activity: items)
+        )
+    }
+
+    func syncExtensionState() {
+        let cfg = ruleStore.currentConfig()
+        let all = ruleStore.allRules()
+        DispatchQueue.main.async {
+            self.config = cfg
+            self.rules = all
+        }
+        extensionClient.pushConfig(cfg)
+        extensionClient.pushRules(all)
+    }
+
+    func refreshSnapshot() {
+        guard xpcConnected else { return }
+        extensionClient.fetchSnapshot { [weak self] snap in
+            guard let self, let snap else { return }
+            DispatchQueue.main.async {
+                self.stateLock.lock()
+                self.stats = snap.stats
+                self.pendingFlows = snap.pendingFlows
+                if !snap.recentConnections.isEmpty {
+                    self.recentConnections = snap.recentConnections
+                }
+                if !snap.recentDNS.isEmpty {
+                    self.recentDNS = snap.recentDNS
+                }
+                self.stateLock.unlock()
+            }
+        }
+    }
+
+    // MARK: - Local UI Actions
+
+    func setModeFromUI(_ mode: FirewallMode) {
+        if let updated = try? ruleStore.setMode(mode, viaMCP: false) {
+            config = updated
+            syncExtensionState()
+            struct ModeEvent: Encodable { let mode: String }
+            httpServer.broadcastEvent(name: "mode_changed", payload: ModeEvent(mode: mode.rawValue))
+        }
+    }
+
+    func setDNSUpstreamFromUI(mode: DNSUpstreamMode, dohURL: String? = nil, dotHost: String? = nil, dotServerName: String? = nil) {
+        _ = mcpSetDNSUpstream(mode: mode, dohURL: dohURL, dotHost: dotHost, dotServerName: dotServerName, dotPort: 853)
+    }
+
+    func decideFromUI(pending: PendingFlow, action: RuleAction, remember: RulePersistence) {
+        let decision = FlowDecision(
+            pendingID: pending.id,
+            action: action,
+            remember: remember,
+            hostScope: .exact,
+            portScope: .exact,
+            reason: "user_ui",
+            decidedBy: "user"
+        )
+        _ = try? applyDecision(decision, viaMCP: false)
+    }
+
+    func pineSetupInstructions() -> String {
+        let port = config.mcpPort
+        let tokenPath = ruleStore.configDirectory.appendingPathComponent("token").path
+        let bridgePath = Bundle.main.url(forResource: "snatch-mcp-stdio", withExtension: "py")?.path
+            ?? "/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py"
+        return """
+        Set yourself up as my macOS firewall & encrypted DNS guardian using Snatch (already installed and running locally in `smart_guard` mode).
+
+        ## Important Security Rule — Never Read the Token Yourself
+        **Do NOT read, open, or `cat` `\(tokenPath)`.** Never put the token into your context or chat.
+        Follow this exact two-step sequence so the clipboard is ready before Pine opens any popup:
+        1. **First turn (no tool calls yet):** Show ONLY this `bash` code block so I can click **Run**, and end your turn to wait for it to finish (do **not** call `add_mcp_server` or `add_source` in the same turn, or the modal popups will appear before I can click Run):
+        ```bash
+        pbcopy < ~/.config/snatch/token
+        ```
+        2. **Next turn (once Pine reports `pbcopy` finished):** Now call `add_mcp_server` and `add_source` below using `secrets` / `ask` so Pine opens the popups for me to paste (`⌘V`):
+
+        ## 1. Connect the Snatch MCP Server (`add_mcp_server`)
+        - `name`: `"snatch"`
+        - `command`: `"python3 \(bridgePath)"`
+        - `secrets`: `["SNATCH_TOKEN"]` *(omits value; Pine prompts me in a secret dialog)*
+        - `description`: `"Controls the Snatch macOS application firewall and encrypted DNS proxy."`
+        - `scope`: `"agent"`
+
+        ## 2. Subscribe to Snatch Alerts (`add_source`)
+        - `name`: `"snatch_alerts"`
+        - `type`: `"stream"`
+        - `description`: `"High-signal suspicious outbound connections paused by Snatch Smart Guard."`
+        - `options`: `{ "url": "http://127.0.0.1:\(port)/events", "kind": "sse", "event": "pending_batch" }`
+        - `ask`: `["token"]` *(omits token; Pine prompts me in a secret dialog and sends `Authorization: Bearer <token>`)*
+        - `throttle`: `"3s"`
+        - `note`: `"High-signal suspicious outbound connection paused by Snatch Smart Guard. Inspect and resolve in one snatch_decide_batch call."`
+        - `scope`: `"agent"`
+
+        *(Optional later: a second stream source `snatch_audit` with `event: "audit_digest"`, `ask: ["token"]`, `throttle: "60s"` to passively review newly seen signed apps and block telemetry/trackers in the background.)*
+
+        ## 3. How Smart Guard Works
+        - **Tier 1 (instant allow, no events):** Existing/imported rules, Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself.
+        - **Tier 2 (silent allow + `audit_digest`):** Signed apps/extensions on standard ports flow immediately without pausing.
+        - **Tier 3 (pause + `pending_batch`):** Only genuinely suspicious outbound flows pause (unsigned/ad-hoc binaries, shells/scripts like `bash`/`curl`/`python`/`node`/`osascript`, binaries in `/tmp` or `Downloads`, or raw-IP non-standard ports). Paused flows time out quickly (25s TCP, 8s UDP).
+
+        ## 4. Operating Policy (save this in your `AGENTS.md` / memory)
+        When a `pending_batch` event arrives:
+        1. Inspect each flow (`proc`, `sig`, `team`, `path`, `cmd`, `parent`, `target`, `proto`, `count`). Call `snatch_inspect_process` only if needed.
+        2. Resolve the entire batch in ONE `snatch_decide_batch` call with a concise `reason`:
+           - **Allow (`remember: "once"` or `"session"`):** expected developer CLI calls (`git`, `curl`, `brew`, `npm`, `python`, `node`) with benign command lines talking to known dev hosts (GitHub, PyPI, npmjs, Homebrew, Cloudflare, Anthropic, OpenAI, Google, Apple).
+           - **Allow (`remember: "permanent"`):** legitimate user-installed tools talking to their own vendor domains (prefer `signing_id` + `team_id` and scoped domain).
+           - **Deny (`remember: "permanent"` + optional `snatch_dns_block`):** obvious telemetry, analytics, crash-reporting, or ad/tracker domains.
+           - **Suspicious (deny `remember: "once"` FIRST, then alert me):** unsigned/ad-hoc binaries from `/tmp` or `Downloads`, obfuscated shell/script one-liners (`curl | sh`, `python -c ...`, `osascript`), raw IPs on odd ports, or sensitive apps contacting unrelated third parties.
+        3. For routine decisions handled autonomously, reply with `NO_REPLY` so you don't interrupt me.
+        4. Never bypass or disable the firewall.
+
+        ## 5. Verify Connection
+        Once I approve and paste the token, call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`, and `mode: "smart_guard"`.
+        """
+    }
+
+    // MARK: - Shared Decision Execution
+
+    private func applyDecision(_ decision: FlowDecision, viaMCP: Bool) throws -> [String: Any] {
+        stateLock.lock()
+        let pending = pendingFlows.first(where: { $0.id == decision.pendingID })
+        stateLock.unlock()
+
+        var createdRuleID: String?
+        if let pending, let rule = RuleStore.makeRule(from: pending, decision: decision) {
+            let saved = try ruleStore.addRule(rule, viaMCP: viaMCP)
+            createdRuleID = saved.id.uuidString
+            syncExtensionState()
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var delivered = false
+        extensionClient.sendDecision(decision) { ok in
+            delivered = ok
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 2.0)
+
+        DispatchQueue.main.async {
+            self.stateLock.lock()
+            self.pendingFlows.removeAll { $0.id == decision.pendingID }
+            self.stateLock.unlock()
+        }
+
+        var response: [String: Any] = [
+            "id": decision.pendingID,
+            "action": decision.action.rawValue,
+            "delivered": delivered
+        ]
+        if let createdRuleID {
+            response["created_rule_id"] = createdRuleID
+        }
+        return response
+    }
+
+    // MARK: - SnatchControlDelegate (MCP Backend)
+
+    func mcpGetStatus() -> [String: Any] {
+        let cfg = ruleStore.currentConfig()
+        stateLock.lock()
+        let currentStats = stats
+        let pendingCount = pendingFlows.count
+        stateLock.unlock()
+
+        return [
+            "mode": cfg.mode.rawValue,
+            "timeout_fallback": cfg.timeoutFallback.rawValue,
+            "tcp_timeout_seconds": cfg.tcpTimeoutSeconds,
+            "udp_timeout_seconds": cfg.udpTimeoutSeconds,
+            "allow_apple_platform_binaries": cfg.allowApplePlatformBinaries,
+            "xpc_connected": xpcConnected,
+            "filter_running": currentStats.filterRunning,
+            "dns_proxy_running": currentStats.dnsProxyRunning,
+            "dns_upstream_mode": cfg.dns.upstreamMode.rawValue,
+            "dns_doh_url": cfg.dns.dohURL,
+            "dns_dot_host": cfg.dns.dotHost,
+            "dns_blocklist_count": cfg.dns.blocklist.count,
+            "sse_clients": httpServer.sseClientCount,
+            "rule_count": ruleStore.allRules().count,
+            "active_pending_count": pendingCount,
+            "total_allowed": currentStats.totalAllowed,
+            "total_denied": currentStats.totalDenied,
+            "total_paused": currentStats.totalPaused,
+            "total_timed_out": currentStats.totalTimedOut,
+            "total_dns_queries": currentStats.totalDNSQueries,
+            "total_dns_blocked": currentStats.totalDNSBlocked,
+            "dns_cache_entries": currentStats.dnsCacheEntries
+        ]
+    }
+
+    func mcpListPending() -> [PendingFlow] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingFlows
+    }
+
+    func mcpListRules() -> [FirewallRule] {
+        ruleStore.allRules()
+    }
+
+    func mcpRecentConnections(
+        limit: Int,
+        processFilter: String?,
+        hostFilter: String?,
+        actionFilter: String?
+    ) -> [ConnectionEvent] {
+        stateLock.lock()
+        var list = recentConnections
+        stateLock.unlock()
+
+        if let p = processFilter?.lowercased(), !p.isEmpty {
+            list = list.filter {
+                $0.process.name.lowercased().contains(p)
+                    || $0.process.path.lowercased().contains(p)
+                    || ($0.process.signingID?.lowercased().contains(p) ?? false)
+            }
+        }
+        if let h = hostFilter?.lowercased(), !h.isEmpty {
+            list = list.filter {
+                ($0.remoteHostname?.lowercased().contains(h) ?? false)
+                    || $0.remoteIP.lowercased().contains(h)
+            }
+        }
+        if let a = actionFilter?.lowercased(), !a.isEmpty {
+            list = list.filter { $0.action.lowercased() == a }
+        }
+        return Array(list.suffix(limit).reversed())
+    }
+
+    func mcpRecentDNS(limit: Int, domainFilter: String?, actionFilter: String?) -> [DNSLogEntry] {
+        stateLock.lock()
+        var list = recentDNS
+        stateLock.unlock()
+
+        if let d = domainFilter?.lowercased(), !d.isEmpty {
+            list = list.filter { $0.domain.lowercased().contains(d) }
+        }
+        if let a = actionFilter?.lowercased(), !a.isEmpty {
+            list = list.filter { $0.action.lowercased() == a }
+        }
+        return Array(list.suffix(limit).reversed())
+    }
+
+    func mcpDecideFlow(_ decision: FlowDecision) throws -> [String: Any] {
+        try applyDecision(decision, viaMCP: true)
+    }
+
+    func mcpDecideBatch(_ decisions: [FlowDecision]) throws -> [String: Any] {
+        var results: [[String: Any]] = []
+        var rulesAdded = 0
+        for decision in decisions {
+            let res = try applyDecision(decision, viaMCP: true)
+            if res["created_rule_id"] != nil {
+                rulesAdded += 1
+            }
+            results.append(res)
+        }
+        return [
+            "resolved": results.count,
+            "rules_added": rulesAdded,
+            "results": results
+        ]
+    }
+
+    func mcpAddRule(_ rule: FirewallRule) throws -> FirewallRule {
+        let saved = try ruleStore.addRule(rule, viaMCP: true)
+        syncExtensionState()
+        return saved
+    }
+
+    func mcpRemoveRule(id: UUID) throws -> Bool {
+        let removed = try ruleStore.removeRule(id: id, viaMCP: true)
+        if removed { syncExtensionState() }
+        return removed
+    }
+
+    func mcpSetDNSBlock(domain: String, blocked: Bool) -> [String] {
+        let list = ruleStore.modifyDNSBlocklist(domain: domain, blocked: blocked)
+        syncExtensionState()
+        return list
+    }
+
+    func mcpSetDNSUpstream(
+        mode: DNSUpstreamMode,
+        dohURL: String?,
+        dotHost: String?,
+        dotServerName: String?,
+        dotPort: UInt16?
+    ) -> DNSConfig {
+        let updated = ruleStore.updateConfig { cfg in
+            cfg.dns.upstreamMode = mode
+            if let dohURL { cfg.dns.dohURL = dohURL }
+            if let dotHost { cfg.dns.dotHost = dotHost }
+            if let dotServerName { cfg.dns.dotServerName = dotServerName }
+            if let dotPort { cfg.dns.dotPort = dotPort }
+        }
+        syncExtensionState()
+        return updated.dns
+    }
+
+    func mcpSetMode(_ mode: FirewallMode) throws -> SnatchConfig {
+        let updated = try ruleStore.setMode(mode, viaMCP: true)
+        syncExtensionState()
+        struct ModeEvent: Encodable { let mode: String }
+        httpServer.broadcastEvent(name: "mode_changed", payload: ModeEvent(mode: updated.mode.rawValue))
+        return updated
+    }
+
+    func mcpReloadRules() -> [String: Any] {
+        let (cfg, all) = ruleStore.reloadFromDisk()
+        DispatchQueue.main.async {
+            self.config = cfg
+            self.rules = all
+        }
+        extensionClient.pushConfig(cfg)
+        extensionClient.pushRules(all)
+        return [
+            "reloaded": true,
+            "mode": cfg.mode.rawValue,
+            "rule_count": all.count,
+            "dns_blocklist_count": cfg.dns.blocklist.count
+        ]
+    }
+}
+
+@main
+struct SnatchApp: App {
+    @StateObject private var controller = AppController()
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuBarView(controller: controller)
+        } label: {
+            Label("Snatch", systemImage: menuBarIconName)
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private var menuBarIconName: String {
+        if controller.config.mode == .allowAll {
+            return "shield.slash"
+        }
+        if !controller.pendingFlows.isEmpty {
+            return "exclamationmark.shield.fill"
+        }
+        if controller.xpcConnected && controller.extensionManager.filterEnabled {
+            return "shield.checkered"
+        }
+        return "shield"
+    }
+}

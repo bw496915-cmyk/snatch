@@ -1,0 +1,26 @@
+import Foundation
+
+public enum SharedConstants {
+    public static let teamID = "4PA764VSFN"
+    public static let appBundleID = "dev.drcmda.snatch"
+    public static let extensionBundleID = "dev.drcmda.snatch.network"
+    public static var machServiceName: String {
+        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+        return "\(teamID).\(extensionBundleID).v\(build)"
+    }
+    public static let appGroupID = "\(teamID).\(appBundleID)"
+
+    public static let defaultMCPPort: UInt16 = 47717
+    public static let defaultTCPPauseTimeout: Double = 25.0
+    public static let defaultUDPPauseTimeout: Double = 8.0
+
+    public static let maxConnectionLogEntries = 500
+    public static let maxDNSLogEntries = 500
+    public static let maxDNSCacheEntries = 4096
+    public static let maxPendingPerProcess = 3
+    public static let maxTotalPending = 20
+
+    /// Kernel-enforced code signing requirement for XPC clients connecting to the System Extension.
+    public static let hostAppCodeSigningRequirement =
+        "anchor apple generic and identifier \"\(appBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
+}

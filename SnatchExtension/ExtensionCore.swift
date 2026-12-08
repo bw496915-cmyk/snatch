@@ -1,0 +1,547 @@
+import Foundation
+import NetworkExtension
+import os.log
+
+enum PausedFlowStage {
+    case newFlow
+    case outboundData
+}
+
+final class PausedFlowItem {
+    weak var provider: FilterDataProvider?
+    let flow: NEFilterFlow
+    let stage: PausedFlowStage
+
+    init(provider: FilterDataProvider, flow: NEFilterFlow, stage: PausedFlowStage) {
+        self.provider = provider
+        self.flow = flow
+        self.stage = stage
+    }
+}
+
+private final class PendingGroup {
+    var pending: PendingFlow
+    let groupKey: String
+    let processKey: String
+    var flows: [PausedFlowItem]
+    var timer: DispatchSourceTimer?
+
+    init(pending: PendingFlow, groupKey: String, processKey: String, firstFlow: PausedFlowItem) {
+        self.pending = pending
+        self.groupKey = groupKey
+        self.processKey = processKey
+        self.flows = [firstFlow]
+    }
+}
+
+private struct DNSCacheEntry {
+    let domain: String
+    let expiresAt: Date
+}
+
+final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCProtocol {
+    static let shared = ExtensionCore()
+
+    private let logger = Logger(subsystem: SharedConstants.extensionBundleID, category: "core")
+    private let stateQueue = DispatchQueue(label: "dev.drcmda.snatch.extension.state", qos: .userInteractive)
+
+    private var config = SnatchConfig()
+    private var rules: [FirewallRule] = []
+    private var stats = ExtensionStats()
+    private var agentConnected = false
+
+    private var dnsCache: [String: DNSCacheEntry] = [:]
+    private var recentConnections: [ConnectionEvent] = []
+    private var recentDNS: [DNSLogEntry] = []
+
+    /// Pending groups keyed by PendingFlow.id
+    private var pendingByID: [String: PendingGroup] = [:]
+    /// Map dedup groupKey -> PendingFlow.id
+    private var pendingIDByGroupKey: [String: String] = [:]
+
+    private var listener: NSXPCListener?
+    private var hostConnection: NSXPCConnection?
+
+    private override init() {
+        super.init()
+    }
+
+    // MARK: - XPC Listener
+
+    func startIPCListener() {
+        stateQueue.async { [weak self] in
+            guard let self, self.listener == nil else { return }
+            let xpcListener = NSXPCListener(machServiceName: SharedConstants.machServiceName)
+            xpcListener.delegate = self
+            xpcListener.resume()
+            self.listener = xpcListener
+            self.logger.info("XPC Mach service listening on \(SharedConstants.machServiceName, privacy: .public)")
+        }
+    }
+
+    func stopIPCListenerIfIdleLocked() {
+        if !stats.filterRunning && !stats.dnsProxyRunning {
+            hostConnection?.invalidate()
+            hostConnection = nil
+            listener?.invalidate()
+            listener = nil
+            logger.info("Both providers stopped; released XPC Mach listener")
+        }
+    }
+
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        // Kernel-enforced code signature verification: only our signed Snatch.app can connect.
+        newConnection.setCodeSigningRequirement(SharedConstants.hostAppCodeSigningRequirement)
+
+        newConnection.exportedInterface = NSXPCInterface(with: SnatchExtensionXPCProtocol.self)
+        newConnection.exportedObject = self
+        newConnection.remoteObjectInterface = NSXPCInterface(with: SnatchHostXPCProtocol.self)
+
+        newConnection.invalidationHandler = { [weak self] in
+            self?.stateQueue.async {
+                if self?.hostConnection === newConnection {
+                    self?.hostConnection = nil
+                    self?.agentConnected = false
+                    self?.releaseAllPendingLocked(action: .allow, reason: "host_disconnected")
+                    self?.logger.info("Host app XPC connection invalidated")
+                }
+            }
+        }
+        newConnection.interruptionHandler = { [weak self] in
+            self?.logger.warning("Host app XPC connection interrupted")
+        }
+
+        stateQueue.async { [weak self] in
+            self?.hostConnection?.invalidate()
+            self?.hostConnection = newConnection
+            newConnection.resume()
+            self?.logger.info("Accepted authenticated XPC connection from Snatch host app")
+        }
+        return true
+    }
+
+    private func hostProxy() -> SnatchHostXPCProtocol? {
+        hostConnection?.remoteObjectProxyWithErrorHandler { [weak self] error in
+            self?.logger.error("Host XPC proxy error: \(error.localizedDescription, privacy: .public)")
+        } as? SnatchHostXPCProtocol
+    }
+
+    // MARK: - SnatchExtensionXPCProtocol
+
+    func registerHost(reply: @escaping (Bool) -> Void) {
+        logger.info("Host registered with System Extension")
+        reply(true)
+    }
+
+    func updateConfig(_ jsonData: Data, reply: @escaping (Bool) -> Void) {
+        do {
+            let decoded = try JSONCodec.makeDecoder().decode(SnatchConfig.self, from: jsonData)
+            stateQueue.async { [weak self] in
+                guard let self else { reply(false); return }
+                self.config = decoded
+                if decoded.mode == .silentAllow || decoded.mode == .allowAll {
+                    self.releaseAllPendingLocked(action: .allow, reason: "mode_\(decoded.mode.rawValue)")
+                } else if decoded.mode == .silentDeny {
+                    self.releaseAllPendingLocked(action: .deny, reason: "mode_silent_deny")
+                }
+                self.logger.info("Updated config: mode=\(decoded.mode.rawValue, privacy: .public), dns=\(decoded.dns.upstreamMode.rawValue, privacy: .public)")
+                reply(true)
+            }
+        } catch {
+            logger.error("Failed to decode SnatchConfig: \(error.localizedDescription, privacy: .public)")
+            reply(false)
+        }
+    }
+
+    func updateRules(_ jsonData: Data, reply: @escaping (Bool) -> Void) {
+        do {
+            let decoded = try JSONCodec.makeDecoder().decode([FirewallRule].self, from: jsonData)
+            stateQueue.async { [weak self] in
+                guard let self else { reply(false); return }
+                self.rules = decoded
+                self.reevaluatePendingLocked()
+                self.logger.info("Updated rule table (\(decoded.count) rules)")
+                reply(true)
+            }
+        } catch {
+            logger.error("Failed to decode rules: \(error.localizedDescription, privacy: .public)")
+            reply(false)
+        }
+    }
+
+    func setAgentConnected(_ connected: Bool, reply: @escaping (Bool) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self else { reply(false); return }
+            self.agentConnected = connected
+            if !connected {
+                self.releaseAllPendingLocked(action: .allow, reason: "agent_disconnected")
+            }
+            self.logger.info("Pine SSE agent connected: \(connected)")
+            reply(true)
+        }
+    }
+
+    func submitDecision(_ jsonData: Data, reply: @escaping (Bool) -> Void) {
+        do {
+            let decision = try JSONCodec.makeDecoder().decode(FlowDecision.self, from: jsonData)
+            stateQueue.async { [weak self] in
+                let ok = self?.resolvePendingLocked(
+                    id: decision.pendingID,
+                    action: decision.action,
+                    reason: decision.reason ?? "decided_by_\(decision.decidedBy)",
+                    timedOut: false
+                ) ?? false
+                reply(ok)
+            }
+        } catch {
+            logger.error("Failed to decode FlowDecision: \(error.localizedDescription, privacy: .public)")
+            reply(false)
+        }
+    }
+
+    func fetchSnapshot(reply: @escaping (Data?) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self else {
+                reply(nil)
+                return
+            }
+            var currentStats = self.stats
+            currentStats.activePendingCount = self.pendingByID.count
+            currentStats.dnsCacheEntries = self.dnsCache.count
+
+            let pending = self.pendingByID.values.map { group -> PendingFlow in
+                var p = group.pending
+                p.flowCount = group.flows.count
+                return p
+            }.sorted { $0.createdAt < $1.createdAt }
+
+            let snapshot = ExtensionSnapshot(
+                stats: currentStats,
+                pendingFlows: pending,
+                recentConnections: self.recentConnections,
+                recentDNS: self.recentDNS
+            )
+            let data = try? JSONCodec.makeEncoder().encode(snapshot)
+            reply(data)
+        }
+    }
+
+    // MARK: - Provider State & Rule Access
+
+    func currentConfigAndRules() -> (SnatchConfig, [FirewallRule], Bool) {
+        stateQueue.sync { (config, rules, agentConnected) }
+    }
+
+    func currentDNSConfig() -> DNSConfig {
+        stateQueue.sync { config.dns }
+    }
+
+    func setFilterRunning(_ running: Bool) {
+        stateQueue.async { [weak self] in
+            self?.stats.filterRunning = running
+            if !running { self?.stopIPCListenerIfIdleLocked() }
+        }
+    }
+
+    func setDNSProxyRunning(_ running: Bool) {
+        stateQueue.async { [weak self] in
+            self?.stats.dnsProxyRunning = running
+            if !running { self?.stopIPCListenerIfIdleLocked() }
+        }
+    }
+
+    // MARK: - Shared In-Memory DNS Cache (DNSProxy -> FilterDataProvider)
+
+    func recordDNSResolution(domain: String, ip: String, ttl: UInt32) {
+        let clampedTTL = max(60.0, min(Double(ttl), 3600.0))
+        let expiry = Date().addingTimeInterval(clampedTTL)
+        let normalized = RuleEngine.normalizeDomain(domain)
+        guard !normalized.isEmpty, !ip.isEmpty else { return }
+
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            if self.dnsCache.count >= SharedConstants.maxDNSCacheEntries {
+                let now = Date()
+                self.dnsCache = self.dnsCache.filter { $0.value.expiresAt > now }
+                if self.dnsCache.count >= SharedConstants.maxDNSCacheEntries {
+                    // Evict oldest quarter
+                    let sortedKeys = self.dnsCache.sorted { $0.value.expiresAt < $1.value.expiresAt }
+                        .prefix(SharedConstants.maxDNSCacheEntries / 4)
+                        .map { $0.key }
+                    for key in sortedKeys {
+                        self.dnsCache.removeValue(forKey: key)
+                    }
+                }
+            }
+            self.dnsCache[ip] = DNSCacheEntry(domain: normalized, expiresAt: expiry)
+        }
+    }
+
+    func lookupDomain(forIP ip: String) -> String? {
+        stateQueue.sync {
+            guard let entry = dnsCache[ip] else { return nil }
+            if entry.expiresAt <= Date() {
+                dnsCache.removeValue(forKey: ip)
+                return nil
+            }
+            return entry.domain
+        }
+    }
+
+    // MARK: - Pending Flow Management (Pause & Ask Pine)
+
+    func enqueuePausedFlow(
+        provider: FilterDataProvider,
+        flow: NEFilterFlow,
+        stage: PausedFlowStage,
+        process: ProcessIdentity,
+        remoteIP: String,
+        remoteHostname: String?,
+        hostnameSource: String?,
+        remotePort: UInt16,
+        networkProtocol: String
+    ) {
+        let processKey = process.stableKey
+        let targetKey = remoteHostname ?? remoteIP
+        let groupKey = "\(processKey)|\(targetKey)|\(remotePort)|\(networkProtocol)"
+
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            let item = PausedFlowItem(provider: provider, flow: flow, stage: stage)
+
+            // 1. Exact dedup (same process + target + port + proto)
+            if let existingID = self.pendingIDByGroupKey[groupKey],
+               let existingGroup = self.pendingByID[existingID] {
+                self.stats.totalPaused += 1
+                existingGroup.flows.append(item)
+                existingGroup.pending.flowCount = existingGroup.flows.count
+                return
+            }
+
+            // 2. Per-process storm coalescing: cap distinct pending groups per process so
+            // VPNs/browsers probing dozens of IPs coalesce into one actionable burst instead of flooding Pine.
+            let processGroups = self.pendingByID.values.filter { $0.processKey == processKey }
+            if processGroups.count >= SharedConstants.maxPendingPerProcess,
+               let targetGroup = processGroups.max(by: { $0.pending.createdAt < $1.pending.createdAt }) {
+                self.stats.totalPaused += 1
+                targetGroup.flows.append(item)
+                targetGroup.pending.flowCount = targetGroup.flows.count
+                let targetStr = "\(targetKey):\(remotePort)"
+                var extras = targetGroup.pending.additionalTargets ?? []
+                if extras.count < 8 && !extras.contains(targetStr) && targetStr != targetGroup.pending.displayTarget {
+                    extras.append(targetStr)
+                    targetGroup.pending.additionalTargets = extras
+                }
+                return
+            }
+
+            // 3. Global backpressure cap: never choke the kernel or Pine if queue is saturated
+            if self.pendingByID.count >= SharedConstants.maxTotalPending {
+                let fallbackAction: RuleAction = self.config.timeoutFallback == .allow ? .allow : .deny
+                self.resumeSingleFlow(item, action: fallbackAction)
+                self.appendConnectionLocked(ConnectionEvent(
+                    process: process,
+                    remoteIP: remoteIP,
+                    remoteHostname: remoteHostname,
+                    hostnameSource: hostnameSource,
+                    remotePort: remotePort,
+                    networkProtocol: networkProtocol,
+                    action: fallbackAction == .allow ? "allowed" : "denied",
+                    reason: "pending_queue_saturated"
+                ))
+                return
+            }
+
+            self.stats.totalPaused += 1
+            let timeout: Double
+            if networkProtocol.lowercased() == "udp" {
+                timeout = min(max(2.0, self.config.udpTimeoutSeconds), 9.0)
+            } else {
+                timeout = min(max(5.0, self.config.tcpTimeoutSeconds), 120.0)
+            }
+
+            let now = Date()
+            let pendingID = "flow-\(UUID().uuidString.prefix(8).lowercased())"
+            let pending = PendingFlow(
+                id: pendingID,
+                createdAt: now,
+                expiresAt: now.addingTimeInterval(timeout),
+                process: process,
+                remoteIP: remoteIP,
+                remoteHostname: remoteHostname,
+                hostnameSource: hostnameSource,
+                remotePort: remotePort,
+                networkProtocol: networkProtocol,
+                direction: "outbound",
+                flowCount: 1
+            )
+
+            let group = PendingGroup(pending: pending, groupKey: groupKey, processKey: processKey, firstFlow: item)
+            let timer = DispatchSource.makeTimerSource(queue: self.stateQueue)
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let fallbackAction: RuleAction = self.config.timeoutFallback == .allow ? .allow : .deny
+                _ = self.resolvePendingLocked(
+                    id: pendingID,
+                    action: fallbackAction,
+                    reason: "timeout_\(fallbackAction.rawValue)",
+                    timedOut: true
+                )
+            }
+            group.timer = timer
+            self.pendingByID[pendingID] = group
+            self.pendingIDByGroupKey[groupKey] = pendingID
+            timer.resume()
+
+            if let data = try? JSONCodec.makeEncoder().encode(pending) {
+                self.hostProxy()?.didReceivePendingFlow(data)
+            }
+        }
+    }
+
+    func cancelAllPending(fallback: RuleAction) {
+        stateQueue.async { [weak self] in
+            self?.releaseAllPendingLocked(action: fallback, reason: "filter_stopped")
+        }
+    }
+
+    private func releaseAllPendingLocked(action: RuleAction, reason: String) {
+        let ids = Array(pendingByID.keys)
+        for id in ids {
+            _ = resolvePendingLocked(id: id, action: action, reason: reason, timedOut: false)
+        }
+    }
+
+    private func reevaluatePendingLocked() {
+        let snapshot = Array(pendingByID)
+        for (id, group) in snapshot {
+            if let eval = RuleEngine.evaluate(
+                process: group.pending.process,
+                remoteIP: group.pending.remoteIP,
+                remoteHostname: group.pending.remoteHostname,
+                remotePort: group.pending.remotePort,
+                networkProtocol: group.pending.networkProtocol,
+                rules: rules,
+                config: config
+            ) {
+                _ = resolvePendingLocked(id: id, action: eval.action, reason: eval.reason, timedOut: false)
+            }
+        }
+    }
+
+    private func resumeSingleFlow(_ item: PausedFlowItem, action: RuleAction) {
+        guard let provider = item.provider else { return }
+        switch (item.stage, action) {
+        case (.newFlow, .allow):
+            provider.resumeFlow(item.flow, with: NEFilterNewFlowVerdict.allow())
+        case (.newFlow, .deny):
+            provider.resumeFlow(item.flow, with: NEFilterNewFlowVerdict.drop())
+        case (.outboundData, .allow):
+            provider.resumeFlow(item.flow, with: NEFilterDataVerdict.allow())
+        case (.outboundData, .deny):
+            provider.resumeFlow(item.flow, with: NEFilterDataVerdict.drop())
+        }
+    }
+
+    @discardableResult
+    private func resolvePendingLocked(
+        id: String,
+        action: RuleAction,
+        reason: String,
+        timedOut: Bool
+    ) -> Bool {
+        guard let group = pendingByID.removeValue(forKey: id) else {
+            return false
+        }
+        pendingIDByGroupKey.removeValue(forKey: group.groupKey)
+        group.timer?.cancel()
+        group.timer = nil
+
+        if timedOut {
+            stats.totalTimedOut += 1
+        }
+
+        for item in group.flows {
+            guard let provider = item.provider else { continue }
+            switch (item.stage, action) {
+            case (.newFlow, .allow):
+                provider.resumeFlow(item.flow, with: NEFilterNewFlowVerdict.allow())
+            case (.newFlow, .deny):
+                provider.resumeFlow(item.flow, with: NEFilterNewFlowVerdict.drop())
+            case (.outboundData, .allow):
+                provider.resumeFlow(item.flow, with: NEFilterDataVerdict.allow())
+            case (.outboundData, .deny):
+                provider.resumeFlow(item.flow, with: NEFilterDataVerdict.drop())
+            }
+        }
+
+        let eventAction: String
+        if timedOut {
+            eventAction = action == .allow ? "timed_out_allowed" : "timed_out_denied"
+        } else {
+            eventAction = action == .allow ? "allowed" : "denied"
+        }
+
+        if action == .allow {
+            stats.totalAllowed += group.flows.count
+        } else {
+            stats.totalDenied += group.flows.count
+        }
+
+        let event = ConnectionEvent(
+            process: group.pending.process,
+            remoteIP: group.pending.remoteIP,
+            remoteHostname: group.pending.remoteHostname,
+            hostnameSource: group.pending.hostnameSource,
+            remotePort: group.pending.remotePort,
+            networkProtocol: group.pending.networkProtocol,
+            action: eventAction,
+            reason: reason
+        )
+        appendConnectionLocked(event)
+        hostProxy()?.didResolvePendingFlow(id, action: eventAction, reason: reason)
+        return true
+    }
+
+    // MARK: - Telemetry Recording
+
+    func recordConnection(_ event: ConnectionEvent) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            if event.action.contains("allowed") {
+                self.stats.totalAllowed += 1
+            } else {
+                self.stats.totalDenied += 1
+            }
+            self.appendConnectionLocked(event)
+        }
+    }
+
+    private func appendConnectionLocked(_ event: ConnectionEvent) {
+        recentConnections.append(event)
+        if recentConnections.count > SharedConstants.maxConnectionLogEntries {
+            recentConnections.removeFirst(recentConnections.count - SharedConstants.maxConnectionLogEntries)
+        }
+        if let data = try? JSONCodec.makeEncoder().encode(event) {
+            hostProxy()?.didRecordConnection(data)
+        }
+    }
+
+    func recordDNS(_ entry: DNSLogEntry) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.stats.totalDNSQueries += 1
+            if entry.action == "blocked" {
+                self.stats.totalDNSBlocked += 1
+            }
+            self.recentDNS.append(entry)
+            if self.recentDNS.count > SharedConstants.maxDNSLogEntries {
+                self.recentDNS.removeFirst(self.recentDNS.count - SharedConstants.maxDNSLogEntries)
+            }
+            if let data = try? JSONCodec.makeEncoder().encode(entry) {
+                self.hostProxy()?.didRecordDNSQuery(data)
+            }
+        }
+    }
+}

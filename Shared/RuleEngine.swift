@@ -1,0 +1,404 @@
+import Foundation
+
+public struct RuleEvaluationResult: Equatable, Sendable {
+    public let action: RuleAction
+    public let matchedRule: FirewallRule?
+    public let reason: String
+
+    public init(action: RuleAction, matchedRule: FirewallRule? = nil, reason: String) {
+        self.action = action
+        self.matchedRule = matchedRule
+        self.reason = reason
+    }
+}
+
+public enum GuardrailError: Error, LocalizedError, Equatable {
+    case wildcardAllowAllForbidden
+    case immutableRuleProtected
+    case mcpModeForbidden(FirewallMode)
+    case invalidCIDR(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .wildcardAllowAllForbidden:
+            return "Guardrail: MCP cannot create a global allow-all rule (must constrain process or host)."
+        case .immutableRuleProtected:
+            return "Guardrail: immutable anti-deadlock rules cannot be modified or deleted via MCP."
+        case .mcpModeForbidden(let mode):
+            return "Guardrail: mode '\(mode.rawValue)' can only be enabled from the local Snatch menu bar UI."
+        case .invalidCIDR(let cidr):
+            return "Invalid IPv4 CIDR notation: '\(cidr)'"
+        }
+    }
+}
+
+public enum RuleEngine {
+    /// Evaluates a flow against ordered rules + baseline config.
+    /// Returns nil when no rule matches (caller should apply FirewallMode: askPine / silentAllow / silentDeny).
+    public static func evaluate(
+        process: ProcessIdentity,
+        remoteIP: String,
+        remoteHostname: String?,
+        remotePort: UInt16,
+        networkProtocol: String,
+        rules: [FirewallRule],
+        config: SnatchConfig,
+        now: Date = Date()
+    ) -> RuleEvaluationResult? {
+        // 0. Always fast-path allow loopback, Snatch itself, and Pine's control plane to prevent deadlock.
+        if isLoopbackIP(remoteIP) {
+            return RuleEvaluationResult(action: .allow, reason: "loopback_fastpath")
+        }
+        if let signingID = process.signingID,
+           (signingID == SharedConstants.appBundleID || signingID == SharedConstants.extensionBundleID),
+           process.teamID == SharedConstants.teamID {
+            return RuleEvaluationResult(action: .allow, reason: "snatch_self")
+        }
+        if isPineControlPlaneProcess(process) {
+            return RuleEvaluationResult(action: .allow, reason: "pine_control_plane")
+        }
+
+        // 1. UI-only global bypass mode.
+        if config.mode == .allowAll {
+            return RuleEvaluationResult(action: .allow, reason: "mode_allow_all")
+        }
+
+        // 2. Match against active, non-expired rules.
+        // Rank by specificity; immutable rules take precedence, and on equal specificity deny beats allow.
+        var bestRule: FirewallRule?
+        var bestScore = -1
+
+        for rule in rules {
+            guard rule.enabled, !rule.isExpired(at: now) else { continue }
+            guard matchesProcess(rule.process, identity: process) else { continue }
+            guard matchesHost(
+                rule.host,
+                ip: remoteIP,
+                hostname: remoteHostname,
+                port: remotePort,
+                networkProtocol: networkProtocol
+            ) else { continue }
+
+            let score = specificityScore(for: rule)
+            if score > bestScore {
+                bestScore = score
+                bestRule = rule
+            } else if score == bestScore, let existing = bestRule {
+                if rule.immutable && !existing.immutable {
+                    bestRule = rule
+                } else if rule.immutable == existing.immutable && rule.action == .deny && existing.action == .allow {
+                    bestRule = rule
+                }
+            }
+        }
+
+        if let bestRule {
+            let reason = bestRule.reason ?? "rule:\(bestRule.id.uuidString.prefix(8))"
+            return RuleEvaluationResult(action: bestRule.action, matchedRule: bestRule, reason: reason)
+        }
+
+        // 3. Optional baseline: allow Apple platform binaries unless explicitly denied above.
+        if config.allowApplePlatformBinaries && process.isPlatformBinary && process.teamID == nil {
+            return RuleEvaluationResult(action: .allow, reason: "apple_platform_binary")
+        }
+
+        return nil
+    }
+
+    /// Validates a rule submitted over MCP before inserting it.
+    public static func validateMCPRule(_ rule: FirewallRule) throws {
+        if rule.immutable {
+            throw GuardrailError.immutableRuleProtected
+        }
+        if rule.action == .allow && rule.process.isAnyProcess && rule.host.isAnyHost {
+            throw GuardrailError.wildcardAllowAllForbidden
+        }
+        if let cidr = rule.host.cidr, parseIPv4CIDR(cidr) == nil {
+            throw GuardrailError.invalidCIDR(cidr)
+        }
+    }
+
+    public static func validateMCPModeChange(_ mode: FirewallMode) throws {
+        if mode == .allowAll {
+            throw GuardrailError.mcpModeForbidden(mode)
+        }
+    }
+
+    // MARK: - Domain & DNS Matching
+
+    public static func isDomainBlocked(_ domain: String, blocklist: [String]) -> Bool {
+        let normalized = normalizeDomain(domain)
+        guard !normalized.isEmpty else { return false }
+        for pattern in blocklist {
+            if matchesDomainPattern(pattern, host: normalized) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isLocalBypassDomain(_ domain: String, bypassSuffixes: [String]) -> Bool {
+        let normalized = normalizeDomain(domain)
+        guard !normalized.isEmpty else { return false }
+        // Single-label hostnames (e.g. "router", "nas") stay on local resolver
+        if !normalized.contains(".") { return true }
+        for suffix in bypassSuffixes {
+            let cleanSuffix = normalizeDomain(suffix)
+            if normalized == cleanSuffix || normalized.hasSuffix(".\(cleanSuffix)") {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func matchesDomainPattern(_ pattern: String, host: String) -> Bool {
+        let p = normalizeDomain(pattern)
+        let h = normalizeDomain(host)
+        guard !p.isEmpty, !h.isEmpty else { return false }
+        if p == "*" { return true }
+        if p.hasPrefix("*.") {
+            let base = String(p.dropFirst(2))
+            return h == base || h.hasSuffix(".\(base)")
+        }
+        return h == p
+    }
+
+    /// Converts a hostname like "api.sub.anthropic.com" into "*.anthropic.com" for domain_wildcard decisions.
+    public static func wildcardDomain(for hostname: String) -> String {
+        let clean = normalizeDomain(hostname)
+        let parts = clean.split(separator: ".")
+        guard parts.count >= 2 else { return clean }
+        let tail = parts.suffix(2).joined(separator: ".")
+        return "*.\(tail)"
+    }
+
+    // MARK: - Private Matchers
+
+    private static func matchesProcess(_ matcher: ProcessMatcher, identity: ProcessIdentity) -> Bool {
+        if let signingID = matcher.signingID {
+            guard identity.signingID == signingID else { return false }
+        }
+        if let teamID = matcher.teamID {
+            guard identity.teamID == teamID else { return false }
+        }
+        if let path = matcher.path {
+            guard identity.path == path else { return false }
+        }
+        if let prefix = matcher.pathPrefix {
+            guard identity.path.hasPrefix(prefix) else { return false }
+        }
+        if let platformOnly = matcher.platformBinaryOnly, platformOnly {
+            guard identity.isPlatformBinary else { return false }
+        }
+        return true
+    }
+
+    private static func matchesHost(
+        _ matcher: HostMatcher,
+        ip: String,
+        hostname: String?,
+        port: UInt16,
+        networkProtocol: String
+    ) -> Bool {
+        if let proto = matcher.networkProtocol?.lowercased(), proto != "any" {
+            guard proto == networkProtocol.lowercased() else { return false }
+        }
+        if let expectedPort = matcher.port {
+            guard expectedPort == port else { return false }
+        }
+        if let domainPattern = matcher.domain {
+            guard let hostname, matchesDomainPattern(domainPattern, host: hostname) else {
+                return false
+            }
+        }
+        if let expectedIP = matcher.ip {
+            guard ip == expectedIP else { return false }
+        }
+        if let cidr = matcher.cidr {
+            guard ipMatchesCIDR(ip, cidr: cidr) else { return false }
+        }
+        return true
+    }
+
+    private static func specificityScore(for rule: FirewallRule) -> Int {
+        var score = 0
+        if rule.immutable { score += 10_000 }
+        if rule.process.signingID != nil { score += 400 }
+        if rule.process.path != nil { score += 350 }
+        if rule.process.pathPrefix != nil { score += 200 }
+        if rule.process.teamID != nil { score += 150 }
+        if rule.process.platformBinaryOnly == true { score += 50 }
+
+        if let domain = rule.host.domain {
+            score += domain.hasPrefix("*.") ? 200 : 400
+        }
+        if rule.host.ip != nil { score += 380 }
+        if rule.host.cidr != nil { score += 180 }
+        if rule.host.port != nil { score += 80 }
+        if let proto = rule.host.networkProtocol, proto.lowercased() != "any" { score += 20 }
+        return score
+    }
+
+    public static func isPineControlPlaneProcess(_ process: ProcessIdentity) -> Bool {
+        if process.path.hasPrefix("/Applications/Pine.app/")
+            || process.path.contains("/.pine/")
+            || process.path.contains("/pine/desktop/") {
+            return true
+        }
+        if let cmd = process.commandLine {
+            if cmd.contains("/pine/bin/pine.js")
+                || cmd.contains("/.pine/")
+                || cmd.contains("/pine/desktop")
+                || cmd.contains("/pine/mcp/") {
+                return true
+            }
+        }
+        if let parent = process.parentPath,
+           parent.hasPrefix("/Applications/Pine.app/") || parent.contains("/.pine/") {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Smart Guard Risk Classifier (Tier 1 / Tier 2 / Tier 3)
+
+    private static let scriptOrShellBinaries: Set<String> = [
+        "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh",
+        "osascript", "python", "python3", "perl", "ruby", "php",
+        "curl", "wget", "nc", "ncat", "socat", "telnet", "ftp", "tftp",
+        "node", "bun", "deno", "expect", "lua", "tclsh"
+    ]
+
+    private static let standardWebAndMailPorts: Set<UInt16> = [
+        53, 80, 123, 443, 465, 587, 853, 993, 995, 5223, 5228, 8080, 8443
+    ]
+
+    /// Returns a non-nil risk reason when a flow should pause & ask Pine in `smart_guard` mode.
+    /// Returns nil for routine signed apps / VPN extensions / LAN traffic (Tier 2 silent-allow + async audit).
+    public static func smartGuardSuspicionReason(
+        process: ProcessIdentity,
+        remoteIP: String,
+        remoteHostname: String?,
+        remotePort: UInt16
+    ) -> String? {
+        // Private / LAN / Tailscale CGNAT / link-local traffic is Tier 2 (never pauses)
+        if isPrivateOrLocalIP(remoteIP) {
+            return nil
+        }
+
+        let nameLower = process.name.lowercased()
+        let pathLower = process.path.lowercased()
+
+        // 1. Suspicious execution directory (/tmp, Downloads, Desktop, hidden dot-folders)
+        if pathLower.hasPrefix("/tmp/")
+            || pathLower.hasPrefix("/private/tmp/")
+            || pathLower.hasPrefix("/var/tmp/")
+            || pathLower.contains("/downloads/")
+            || pathLower.contains("/desktop/")
+            || pathLower.contains("/.cache/")
+            || pathLower.contains("/.local/") {
+            return "suspicious_path"
+        }
+
+        // 2. Shell, script interpreter, or raw transfer CLI (unless matched by an explicit rule)
+        if scriptOrShellBinaries.contains(nameLower)
+            || nameLower.hasPrefix("python3.") {
+            return "script_or_shell"
+        }
+
+        // 3. Unsigned or ad-hoc signed binary making outbound internet connections
+        if process.isAdHocSigned || process.signingID == nil || process.signingID?.isEmpty == true {
+            return "unsigned_or_adhoc"
+        }
+
+        // 4. Signed VPN / Network System Extensions (.appex / .systemextension) with valid Team ID stay Tier 2
+        if process.teamID != nil,
+           (pathLower.contains(".appex/") || pathLower.contains(".systemextension/")) {
+            return nil
+        }
+
+        // 5. Raw IP (no DNS / no SNI / no HTTP Host) on a non-standard port
+        if (remoteHostname == nil || remoteHostname?.isEmpty == true)
+            && !standardWebAndMailPorts.contains(remotePort) {
+            return "raw_ip_unusual_port"
+        }
+
+        // 6. Signed binary running outside standard macOS install locations
+        let inTrustedLocation = process.path.hasPrefix("/Applications/")
+            || process.path.hasPrefix("/System/")
+            || process.path.hasPrefix("/Library/")
+            || process.path.hasPrefix("/usr/")
+            || process.path.hasPrefix("/opt/homebrew/")
+        if !inTrustedLocation {
+            return "untrusted_install_location"
+        }
+
+        // Routine signed app on standard traffic -> Tier 2 (allow immediately + async audit digest)
+        return nil
+    }
+
+    public static func isPrivateOrLocalIP(_ ip: String) -> Bool {
+        if isLoopbackIP(ip) { return true }
+        let privateCIDRs = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "100.64.0.0/10", // Tailscale / CGNAT
+            "224.0.0.0/4",   // Multicast
+            "255.255.255.255/32"
+        ]
+        for cidr in privateCIDRs where ipMatchesCIDR(ip, cidr: cidr) {
+            return true
+        }
+        let lower = ip.lowercased()
+        if lower.hasPrefix("fe80:") || lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower.hasPrefix("ff") {
+            return true
+        }
+        return false
+    }
+
+    /// Returns a coarse registrable base domain (e.g. "edge.api.slack.com" -> "slack.com") for deduplicating async audit notices.
+    public static func registrableDomain(for hostname: String) -> String {
+        let clean = normalizeDomain(hostname)
+        let parts = clean.split(separator: ".")
+        guard parts.count >= 2 else { return clean }
+        return parts.suffix(2).joined(separator: ".")
+    }
+
+    public static func isLoopbackIP(_ ip: String) -> Bool {
+        ip == "127.0.0.1" || ip == "::1" || ip.hasPrefix("127.") || ip == "::ffff:127.0.0.1"
+    }
+
+    public static func normalizeDomain(_ domain: String) -> String {
+        domain.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+    }
+
+    public static func ipMatchesCIDR(_ ip: String, cidr: String) -> Bool {
+        guard let (network, mask) = parseIPv4CIDR(cidr),
+              let addr = parseIPv4(ip) else {
+            return false
+        }
+        return (addr & mask) == (network & mask)
+    }
+
+    public static func parseIPv4CIDR(_ cidr: String) -> (UInt32, UInt32)? {
+        let parts = cidr.split(separator: "/")
+        guard parts.count == 2,
+              let ip = parseIPv4(String(parts[0])),
+              let prefixLen = Int(parts[1]),
+              prefixLen >= 0 && prefixLen <= 32 else {
+            return nil
+        }
+        let mask: UInt32 = prefixLen == 0 ? 0 : (~UInt32(0) << UInt32(32 - prefixLen))
+        return (ip, mask)
+    }
+
+    private static func parseIPv4(_ ip: String) -> UInt32? {
+        var addr = in_addr()
+        guard inet_pton(AF_INET, ip, &addr) == 1 else { return nil }
+        return UInt32(bigEndian: addr.s_addr)
+    }
+}

@@ -1,0 +1,9 @@
+build/
+*.xcodeproj/
+*.xcworkspace/
+*.xcresult
+.DS_Store
+__pycache__/
+*.pyc
+.swiftpm/
+DerivedData/
