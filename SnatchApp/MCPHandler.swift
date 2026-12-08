@@ -515,9 +515,9 @@ public final class MCPHandler {
                 "type": "object",
                 "properties": [
                     "mode": ["type": "string", "enum": ["doh", "dot", "system"]],
-                    "doh_url": ["type": "string", "description": "DoH endpoint URL, e.g. https://1.1.1.1/dns-query or https://9.9.9.9/dns-query"],
-                    "dot_host": ["type": "string", "description": "DoT IP address, e.g. 1.1.1.1 or 9.9.9.9"],
-                    "dot_server_name": ["type": "string", "description": "TLS SNI for DoT, e.g. cloudflare-dns.com"],
+                    "doh_url": ["type": "string", "description": "DoH endpoint URL, e.g. https://9.9.9.9/dns-query or https://1.1.1.1/dns-query"],
+                    "dot_host": ["type": "string", "description": "DoT IP address, e.g. 9.9.9.9 or 1.1.1.1"],
+                    "dot_server_name": ["type": "string", "description": "TLS SNI for DoT, e.g. dns.quad9.net"],
                     "dot_port": ["type": "integer", "description": "DoT port (default 853)"]
                 ],
                 "required": ["mode"]
