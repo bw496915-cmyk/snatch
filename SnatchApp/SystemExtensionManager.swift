@@ -152,7 +152,7 @@ final class SystemExtensionManager: NSObject, ObservableObject, OSSystemExtensio
                         self?.statusMessage = "Filter save error: \(saveError.localizedDescription)"
                     } else {
                         self?.filterEnabled = manager.isEnabled
-                        self?.statusMessage = enabled ? "Firewall enabled" : "Firewall disabled"
+                        self?.statusMessage = ""
                     }
                     completion?()
                 }
@@ -184,7 +184,7 @@ final class SystemExtensionManager: NSObject, ObservableObject, OSSystemExtensio
                         self?.statusMessage = "DNS proxy save error: \(saveError.localizedDescription)"
                     } else {
                         self?.dnsProxyEnabled = manager.isEnabled
-                        self?.statusMessage = enabled ? "Encrypted DNS enabled" : "Encrypted DNS disabled"
+                        self?.statusMessage = ""
                     }
                 }
             }
