@@ -213,6 +213,61 @@ public struct FirewallRule: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct DNSBlocklistSubscription: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var url: String
+    public var enabled: Bool
+    public var domainCount: Int
+    public var lastUpdatedAt: Date?
+    public var lastError: String?
+
+    public init(
+        id: String,
+        name: String,
+        url: String,
+        enabled: Bool = true,
+        domainCount: Int = 0,
+        lastUpdatedAt: Date? = nil,
+        lastError: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.enabled = enabled
+        self.domainCount = domainCount
+        self.lastUpdatedAt = lastUpdatedAt
+        self.lastError = lastError
+    }
+
+    public static let defaultSubscriptions: [DNSBlocklistSubscription] = [
+        DNSBlocklistSubscription(
+            id: "hagezi-light",
+            name: "HaGeZi Multi Light",
+            url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt",
+            enabled: true
+        ),
+        DNSBlocklistSubscription(
+            id: "hagezi-tif-mini",
+            name: "HaGeZi Threat Intel",
+            url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt",
+            enabled: true
+        ),
+        DNSBlocklistSubscription(
+            id: "oisd-small",
+            name: "OISD Small",
+            url: "https://small.oisd.nl/domainswild2",
+            enabled: false
+        ),
+        DNSBlocklistSubscription(
+            id: "hagezi-pro",
+            name: "HaGeZi Multi Pro",
+            url: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
+            enabled: false
+        )
+    ]
+}
+
 public struct DNSConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var upstreamMode: DNSUpstreamMode
@@ -221,6 +276,8 @@ public struct DNSConfig: Codable, Equatable, Sendable {
     public var dotServerName: String
     public var dotPort: UInt16
     public var blocklist: [String]
+    public var allowlist: [String]
+    public var subscriptions: [DNSBlocklistSubscription]
     public var bypassLocalDomains: [String]
 
     public init(
@@ -231,6 +288,8 @@ public struct DNSConfig: Codable, Equatable, Sendable {
         dotServerName: String = "dns.quad9.net",
         dotPort: UInt16 = 853,
         blocklist: [String] = [],
+        allowlist: [String] = [],
+        subscriptions: [DNSBlocklistSubscription] = DNSBlocklistSubscription.defaultSubscriptions,
         bypassLocalDomains: [String] = ["local", "lan", "home.arpa", "internal", "localhost"]
     ) {
         self.enabled = enabled
@@ -240,7 +299,23 @@ public struct DNSConfig: Codable, Equatable, Sendable {
         self.dotServerName = dotServerName
         self.dotPort = dotPort
         self.blocklist = blocklist
+        self.allowlist = allowlist
+        self.subscriptions = subscriptions
         self.bypassLocalDomains = bypassLocalDomains
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.upstreamMode = try c.decodeIfPresent(DNSUpstreamMode.self, forKey: .upstreamMode) ?? .doh
+        self.dohURL = try c.decodeIfPresent(String.self, forKey: .dohURL) ?? "https://9.9.9.9/dns-query"
+        self.dotHost = try c.decodeIfPresent(String.self, forKey: .dotHost) ?? "9.9.9.9"
+        self.dotServerName = try c.decodeIfPresent(String.self, forKey: .dotServerName) ?? "dns.quad9.net"
+        self.dotPort = try c.decodeIfPresent(UInt16.self, forKey: .dotPort) ?? 853
+        self.blocklist = try c.decodeIfPresent([String].self, forKey: .blocklist) ?? []
+        self.allowlist = try c.decodeIfPresent([String].self, forKey: .allowlist) ?? []
+        self.subscriptions = try c.decodeIfPresent([DNSBlocklistSubscription].self, forKey: .subscriptions) ?? DNSBlocklistSubscription.defaultSubscriptions
+        self.bypassLocalDomains = try c.decodeIfPresent([String].self, forKey: .bypassLocalDomains) ?? ["local", "lan", "home.arpa", "internal", "localhost"]
     }
 }
 

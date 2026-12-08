@@ -47,6 +47,7 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     private var config = SnatchConfig()
     private var rules: [FirewallRule] = []
+    private var subscribedBlocklist = DomainBlocklistIndex()
     private var stats = ExtensionStats()
     private var agentConnected = false
 
@@ -169,6 +170,19 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         }
     }
 
+    func updateSubscribedBlocklist(_ data: Data, reply: @escaping (Bool) -> Void) {
+        // Parse off stateQueue so DNS/filter lookups stay non-blocking during reload.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let index = DomainBlocklistIndex.fromUTF8Data(data)
+            self?.stateQueue.async { [weak self] in
+                guard let self else { reply(false); return }
+                self.subscribedBlocklist = index
+                self.logger.info("Updated subscribed DNS blocklist (\(index.count) domains)")
+                reply(true)
+            }
+        }
+    }
+
     func setAgentConnected(_ connected: Bool, reply: @escaping (Bool) -> Void) {
         stateQueue.async { [weak self] in
             guard let self else { reply(false); return }
@@ -234,6 +248,22 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     func currentDNSConfig() -> DNSConfig {
         stateQueue.sync { config.dns }
+    }
+
+    func dnsConfigAndBlockReason(for domain: String?) -> (DNSConfig, String?) {
+        stateQueue.sync {
+            let dns = config.dns
+            guard let domain, !domain.isEmpty else {
+                return (dns, nil)
+            }
+            let reason = RuleEngine.dnsBlockReason(
+                domain: domain,
+                manualBlocklist: dns.blocklist,
+                allowlist: dns.allowlist,
+                subscribedIndex: subscribedBlocklist
+            )
+            return (dns, reason)
+        }
     }
 
     func setFilterRunning(_ running: Bool) {

@@ -7,7 +7,7 @@ Snatch puts a fast, in-memory Swift data plane in macOS's Network Extension fram
 ## Highlights
 
 - **3-Tier Smart Guard firewall (`NEFilterDataProvider`):** Microsecond rule matching by code-signing ID, Apple Team ID, binary path/prefix, domain/wildcard, IP/CIDR, port, and protocol — with TLS ClientHello SNI and HTTP `Host` peeking plus `KERN_PROCARGS2` command-line inspection.
-- **Encrypted DNS (`NEDNSProxyProvider`):** System-wide DoH (RFC 8484, defaults to Swiss non-profit Quad9 `9.9.9.9`) and DoT (TLS:853) in the same System Extension process, feeding an in-memory IP→domain cache directly to the firewall, with per-domain `NXDOMAIN` blocking and local/split-DNS passthrough (`.local`, Tailscale MagicDNS, etc.).
+- **Encrypted DNS + Blocklist Subscriptions (`NEDNSProxyProvider`):** System-wide DoH (RFC 8484, defaults to Swiss non-profit Quad9 `9.9.9.9`) and DoT (TLS:853) in the same System Extension process, feeding an in-memory IP→domain cache directly to the firewall, with fast `O(labels)` open-source DNS blocklist subscriptions (HaGeZi Multi Light + HaGeZi Threat Intel enabled by default, OISD Small & HaGeZi Multi Pro one click away, plus custom HTTPS domain/hosts/AdBlock lists), allowlist overrides, and local/split-DNS passthrough (`.local`, Tailscale MagicDNS, etc.).
 - **Generic WireGuard VPN control & Login Item:** Auto-discovers standard `wg-quick` `.conf` profiles (Mullvad, IVPN, ProtonVPN, self-hosted) with a menu bar toggle, multi-profile switcher, optional **Auto-Connect VPN on Launch** + **Launch at Login** (`SMAppService`), and `snatch_set_vpn` MCP tool — without ever reading private keys.
 - **Zero-deadlock Pine integration:** Immutable anti-deadlock rules, automatic fail-open if no SSE agent is attached, per-process storm coalescing, and debounced `pending_batch` + `audit_digest` SSE streams.
 - **Little Snitch 6 rule importer:** Migrate existing allow/deny rules, `via` CLI rules, and DNS encryption exceptions in one command.
@@ -32,7 +32,7 @@ If no SSE client is connected (`sse_clients == 0`), Snatch automatically fails o
 │  ├─ MenuBarView + SystemExtensionManager + WireGuardManager              │
 │  ├─ RuleStore (~/.config/snatch/{config.json,rules.json,token})          │
 │  └─ LocalHTTPServer (127.0.0.1:47717, Bearer auth)                       │
-│     ├─ POST /mcp     (15 MCP tools, readOnlyHint annotations)            │
+│     ├─ POST /mcp     (16 MCP tools, readOnlyHint annotations)            │
 │     ├─ GET  /events  (SSE: pending_batch, audit_digest, flow_resolved,   │
 │     │                      dns_blocked, mode_changed, vpn_changed)       │
 │     └─ GET  /health                                                      │
@@ -78,7 +78,7 @@ On first launch, click the shield icon in your menu bar → **Install & Activate
 2. Your agent never reads `~/.config/snatch/token` directly — it gives you a runnable `pbcopy < ~/.config/snatch/token` block first, waits for it to finish, and then opens Pine's native secret dialogs (`add_mcp_server` + `add_source`) so you can paste (`⌘V`) safely.
 3. For sandboxed agents, Snatch bundles `snatch-mcp-stdio.py` inside `/Applications/Snatch.app/Contents/Resources/snatch-mcp-stdio.py`. Direct Streamable HTTP clients can connect to `http://127.0.0.1:47717/mcp` with `Authorization: Bearer <token>`.
 
-## MCP Tools Reference (15 Tools)
+## MCP Tools Reference (16 Tools)
 
 All tools include MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) for safe integration with Pine's `approve: "tainted"` policy.
 
@@ -94,7 +94,8 @@ All tools include MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempot
 | `snatch_decide_batch` | Mutating | Resolve multiple paused flows in one call (saving a rule unblocks matching pending flows immediately) |
 | `snatch_add_rule` | Mutating | Add an explicit process/host rule (optional TTL) |
 | `snatch_remove_rule` | Mutating | Delete a non-immutable rule by UUID |
-| `snatch_dns_block` | Mutating | Add or remove a domain (`exact` or `*.wildcard`) from the DNS blocklist |
+| `snatch_dns_block` | Mutating | Block or unblock a domain (`exact` or `*.wildcard`); unblocking also allowlists it over subscribed lists |
+| `snatch_dns_subscriptions` | Mutating | List, enable, disable, add, remove, or refresh DNS blocklist subscriptions (HaGeZi, OISD, custom HTTPS lists) |
 | `snatch_set_dns_upstream` | Mutating | Switch encrypted DNS upstream (`doh`, `dot`, or `system`) |
 | `snatch_set_mode` | Mutating | Switch mode (`smart_guard`, `ask_pine`, `silent_allow`, `silent_deny`) |
 | `snatch_reload_rules` | Mutating | Hot-reload `config.json` and `rules.json` from `~/.config/snatch/` |

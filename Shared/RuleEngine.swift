@@ -401,4 +401,132 @@ public enum RuleEngine {
         guard inet_pton(AF_INET, ip, &addr) == 1 else { return nil }
         return UInt32(bigEndian: addr.s_addr)
     }
+
+    /// Evaluates whether a DNS domain should be blocked, taking allowlist overrides,
+    /// manual blocklist patterns, and the fast O(labels) subscribed blocklist index into account.
+    /// Returns nil if allowed, or the blocking source ("blocklist" / "subscription_blocklist").
+    public static func dnsBlockReason(
+        domain: String,
+        manualBlocklist: [String],
+        allowlist: [String],
+        subscribedIndex: DomainBlocklistIndex
+    ) -> String? {
+        if !allowlist.isEmpty && isDomainBlocked(domain, blocklist: allowlist) {
+            return nil
+        }
+        if !manualBlocklist.isEmpty && isDomainBlocked(domain, blocklist: manualBlocklist) {
+            return "blocklist"
+        }
+        if !subscribedIndex.isEmpty && subscribedIndex.contains(domain) {
+            return "subscription_blocklist"
+        }
+        return nil
+    }
+}
+
+/// High-speed O(labels) suffix-matching DNS blocklist backed by a HashSet.
+/// Supports parsing plain domain lists, wildcard lists (`*.example.com`),
+/// hosts files (`0.0.0.0 example.com`), and AdBlock (`||example.com^`) syntax.
+public struct DomainBlocklistIndex: Sendable {
+    private var domains: Set<String>
+
+    public init(domains: Set<String> = []) {
+        self.domains = domains
+    }
+
+    public var count: Int { domains.count }
+    public var isEmpty: Bool { domains.isEmpty }
+
+    /// Returns true if `domain` or any parent label suffix is present in the index.
+    public func contains(_ domain: String) -> Bool {
+        guard !domains.isEmpty else { return false }
+        let clean = RuleEngine.normalizeDomain(domain)
+        guard !clean.isEmpty else { return false }
+        if domains.contains(clean) {
+            return true
+        }
+        var slice = clean[...]
+        while let dot = slice.firstIndex(of: ".") {
+            slice = slice[slice.index(after: dot)...]
+            if slice.isEmpty { break }
+            if domains.contains(String(slice)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Parses a newline-delimited UTF-8 blocklist payload (already normalized or raw).
+    public static func fromUTF8Data(_ data: Data) -> DomainBlocklistIndex {
+        guard let text = String(data: data, encoding: .utf8) else {
+            return DomainBlocklistIndex()
+        }
+        return DomainBlocklistIndex(domains: parseDomains(from: text))
+    }
+
+    /// Parses domains from plain domain lists, `*.domain`, hosts files, or AdBlock `||domain^` lists.
+    public static func parseDomains(from text: String) -> Set<String> {
+        var result = Set<String>()
+        result.reserveCapacity(min(text.utf8.count / 20, 300_000))
+
+        text.enumerateLines { rawLine, _ in
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("!") || line.hasPrefix("[") || line.hasPrefix("@@") {
+                return
+            }
+
+            // Strip inline comments
+            if let hashIdx = line.firstIndex(of: "#") {
+                line = String(line[..<hashIdx]).trimmingCharacters(in: .whitespaces)
+            }
+            if line.isEmpty { return }
+
+            // AdBlock format: ||example.com^ or ||example.com^$third-party
+            if line.hasPrefix("||") {
+                var rest = line.dropFirst(2)
+                if let caret = rest.firstIndex(of: "^") {
+                    rest = rest[..<caret]
+                } else if let dollar = rest.firstIndex(of: "$") {
+                    rest = rest[..<dollar]
+                }
+                line = String(rest)
+            } else {
+                // Hosts format: "0.0.0.0 ads.example.com" or "127.0.0.1 ads.example.com"
+                let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count >= 2,
+                   parts[0] == "0.0.0.0" || parts[0] == "127.0.0.1" || parts[0] == "::" || parts[0] == "::1" {
+                    line = String(parts[1])
+                } else if parts.count > 1 {
+                    // Ignore unrecognized multi-column directives
+                    return
+                }
+            }
+
+            if line.hasPrefix("*.") {
+                line = String(line.dropFirst(2))
+            }
+
+            let normalized = RuleEngine.normalizeDomain(line)
+            guard isValidBlocklistDomain(normalized) else { return }
+            result.insert(normalized)
+        }
+        return result
+    }
+
+    private static func isValidBlocklistDomain(_ domain: String) -> Bool {
+        guard domain.count >= 3, domain.count <= 253, domain.contains(".") else { return false }
+        if domain == "localhost" || domain.hasSuffix(".local") || domain.hasSuffix(".localhost") || domain == "broadcasthost" {
+            return false
+        }
+        for scalar in domain.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 97 && v <= 122) // a-z
+                || (v >= 48 && v <= 57)    // 0-9
+                || v == 45                 // -
+                || v == 46                 // .
+                || v == 95                 // _
+            if !ok { return false }
+        }
+        return !domain.contains("..")
+    }
 }

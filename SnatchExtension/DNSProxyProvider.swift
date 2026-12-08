@@ -176,13 +176,13 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         completion: @escaping (Data?) -> Void
     ) {
         let start = CFAbsoluteTimeGetCurrent()
-        let dnsConfig = ExtensionCore.shared.currentDNSConfig()
         let question = DNSWireParser.parseQuestion(from: queryData)
         let domain = question?.domain ?? "<unknown>"
         let qtype = question?.qtypeName ?? "?"
+        let (dnsConfig, blockReason) = ExtensionCore.shared.dnsConfigAndBlockReason(for: question?.domain)
 
-        // 1. Check DNS blocklist
-        if let question, RuleEngine.isDomainBlocked(question.domain, blocklist: dnsConfig.blocklist) {
+        // 1. Check DNS blocklist (manual + subscribed lists, respecting allowlist)
+        if let blockReason {
             let blocked = DNSWireParser.synthesizeBlockedResponse(for: queryData)
             let latencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             ExtensionCore.shared.recordDNS(DNSLogEntry(
@@ -190,7 +190,7 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                 queryType: qtype,
                 process: process,
                 action: "blocked",
-                upstream: "blocklist",
+                upstream: blockReason,
                 resolvedIPs: [],
                 latencyMs: latencyMs
             ))

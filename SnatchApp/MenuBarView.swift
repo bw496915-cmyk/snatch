@@ -413,6 +413,59 @@ struct MenuBarView: View {
                 )
                 .opacity(controller.extensionManager.dnsProxyEnabled ? 1.0 : 0.45)
                 .disabled(!controller.extensionManager.dnsProxyEnabled)
+
+                // Compact Blocklist Subscriptions bar inside Encrypted DNS
+                HStack(spacing: 6) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text(blocklistSummaryText)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if controller.blocklistManager.isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.65)
+                    }
+                    Menu {
+                        ForEach(controller.blocklistManager.subscriptions) { sub in
+                            Toggle(
+                                sub.domainCount > 0
+                                    ? "\(sub.name) (\(formatCount(sub.domainCount)))"
+                                    : sub.name,
+                                isOn: Binding(
+                                    get: { sub.enabled },
+                                    set: { newVal in
+                                        _ = try? controller.blocklistManager.setSubscriptionEnabled(id: sub.id, enabled: newVal)
+                                    }
+                                )
+                            )
+                        }
+                        Divider()
+                        Button("Refresh Blocklists Now") {
+                            controller.blocklistManager.refreshEnabled(force: true)
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Blocklists")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }
+                .opacity(controller.extensionManager.dnsProxyEnabled ? 1.0 : 0.45)
+                .disabled(!controller.extensionManager.dnsProxyEnabled)
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
@@ -524,6 +577,18 @@ struct MenuBarView: View {
     private var filterStatusText: String {
         if !controller.extensionManager.filterEnabled { return "Off" }
         return controller.stats.filterRunning ? "Active" : "Starting…"
+    }
+
+    private var blocklistSummaryText: String {
+        if controller.blocklistManager.isRefreshing {
+            return "Updating blocklists…"
+        }
+        let total = controller.blocklistManager.totalBlockedDomains + controller.config.dns.blocklist.count
+        let enabledLists = controller.blocklistManager.subscriptions.filter(\.enabled).count
+        if total == 0 {
+            return enabledLists > 0 ? "\(enabledLists) lists pending sync" : "No blocklists active"
+        }
+        return "\(formatCount(total)) domains blocked"
     }
 
     private var vpnStatusText: String {

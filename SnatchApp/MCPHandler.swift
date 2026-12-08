@@ -15,6 +15,7 @@ public protocol SnatchControlDelegate: AnyObject {
     func mcpSetMode(_ mode: FirewallMode) throws -> SnatchConfig
     func mcpReloadRules() -> [String: Any]
     func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any]
+    func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any]
 }
 
 public final class MCPHandler {
@@ -285,6 +286,16 @@ public final class MCPHandler {
                 let outcome = try delegate.mcpSetVPN(enabled: enabled, profile: profile)
                 return toolJSON(outcome)
 
+            case "snatch_dns_subscriptions":
+                let action = (args["action"] as? String)?.lowercased() ?? "list"
+                let outcome = try delegate.mcpDNSSubscriptions(
+                    action: action,
+                    id: nonEmptyString(args["id"]),
+                    name: nonEmptyString(args["name"]),
+                    url: nonEmptyString(args["url"])
+                )
+                return toolJSON(outcome)
+
             default:
                 return toolError("Unknown tool: \(name)")
             }
@@ -497,7 +508,7 @@ public final class MCPHandler {
         ],
         [
             "name": "snatch_dns_block",
-            "description": "Add or remove a domain (exact or *.wildcard) from the encrypted DNS proxy blocklist.",
+            "description": "Block or unblock a domain (exact or *.wildcard) in the encrypted DNS proxy. Unblocking also allowlists the domain so it overrides subscribed blocklists.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -554,6 +565,21 @@ public final class MCPHandler {
                 "required": ["enabled"]
             ],
             "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_dns_subscriptions",
+            "description": "List, enable, disable, add, remove, or refresh open-source DNS blocklist subscriptions (HaGeZi, OISD, or custom HTTPS domain/hosts/AdBlock lists).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "action": ["type": "string", "enum": ["list", "enable", "disable", "add", "remove", "refresh"], "description": "Operation to perform (default: list)"],
+                    "id": ["type": "string", "description": "Subscription ID for enable/disable/remove (e.g. hagezi-light, hagezi-tif-mini, oisd-small, hagezi-pro)"],
+                    "name": ["type": "string", "description": "Display name when adding a custom subscription"],
+                    "url": ["type": "string", "description": "HTTPS URL of a domain, hosts, or AdBlock blocklist when action is 'add'"]
+                ],
+                "required": ["action"]
+            ],
+            "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true]
         ]
     ]
 }

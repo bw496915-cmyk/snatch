@@ -171,15 +171,22 @@ public final class RuleStore {
     public func modifyDNSBlocklist(domain: String, blocked: Bool) -> [String] {
         let normalized = RuleEngine.normalizeDomain(domain)
         return updateConfig { cfg in
-            var set = Set(cfg.dns.blocklist.map { RuleEngine.normalizeDomain($0) })
+            var blockSet = Set(cfg.dns.blocklist.map { RuleEngine.normalizeDomain($0) })
+            var allowSet = Set(cfg.dns.allowlist.map { RuleEngine.normalizeDomain($0) })
             if blocked {
                 if !normalized.isEmpty {
-                    set.insert(normalized)
+                    blockSet.insert(normalized)
+                    allowSet.remove(normalized)
                 }
             } else {
-                set.remove(normalized)
+                blockSet.remove(normalized)
+                // Also allowlist so unblocking a domain overrides subscribed blocklists.
+                if !normalized.isEmpty {
+                    allowSet.insert(normalized)
+                }
             }
-            cfg.dns.blocklist = set.sorted()
+            cfg.dns.blocklist = blockSet.sorted()
+            cfg.dns.allowlist = allowSet.sorted()
         }.dns.blocklist
     }
 

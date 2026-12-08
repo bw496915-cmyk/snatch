@@ -217,9 +217,10 @@ final class SnatchCoreTests: XCTestCase {
         let listResp = try XCTUnwrap(JSONSerialization.jsonObject(with: listRespData) as? [String: Any])
         let listResult = try XCTUnwrap(listResp["result"] as? [String: Any])
         let tools = try XCTUnwrap(listResult["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, 15)
+        XCTAssertEqual(tools.count, 16)
         let names = Set(tools.compactMap { $0["name"] as? String })
         XCTAssertTrue(names.contains("snatch_set_vpn"))
+        XCTAssertTrue(names.contains("snatch_dns_subscriptions"))
 
         // Notification returns nil (no JSON-RPC response)
         let notifReq = Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8)
@@ -327,5 +328,63 @@ final class SnatchCoreTests: XCTestCase {
             config: cfg
         )
         XCTAssertNil(randomEval)
+    }
+
+    func testSubscribedBlocklistIndexAndAllowlistPrecedence() {
+        let sampleList = """
+        # Comment line
+        ! AdBlock comment
+        @@||allowed.example.com^
+        0.0.0.0 ads.doubleclick.net
+        127.0.0.1 tracker.example.org # inline comment
+        ||telemetry.vendor.io^
+        *.metrics.foo.bar
+        badware.test
+        localhost
+        myprinter.local
+        """
+        let index = DomainBlocklistIndex.fromUTF8Data(Data(sampleList.utf8))
+        XCTAssertEqual(index.count, 5)
+
+        // Exact & subdomain suffix matching (O(labels))
+        XCTAssertTrue(index.contains("ads.doubleclick.net"))
+        XCTAssertTrue(index.contains("sub.ads.doubleclick.net"))
+        XCTAssertTrue(index.contains("telemetry.vendor.io"))
+        XCTAssertTrue(index.contains("a.b.metrics.foo.bar"))
+        XCTAssertTrue(index.contains("badware.test"))
+
+        // No false partial-label suffix match
+        XCTAssertFalse(index.contains("notbadware.test"))
+        XCTAssertFalse(index.contains("example.org"))
+        XCTAssertFalse(index.contains("localhost"))
+        XCTAssertFalse(index.contains("myprinter.local"))
+
+        // Allowlist overrides subscribed blocklists; manual blocklist still blocks
+        XCTAssertEqual(
+            RuleEngine.dnsBlockReason(
+                domain: "sub.telemetry.vendor.io",
+                manualBlocklist: [],
+                allowlist: [],
+                subscribedIndex: index
+            ),
+            "subscription_blocklist"
+        )
+        XCTAssertNil(
+            RuleEngine.dnsBlockReason(
+                domain: "sub.telemetry.vendor.io",
+                manualBlocklist: [],
+                allowlist: ["*.vendor.io"],
+                subscribedIndex: index
+            )
+        )
+        XCTAssertEqual(
+            RuleEngine.dnsBlockReason(
+                domain: "custom-tracker.example",
+                manualBlocklist: ["*.custom-tracker.example"],
+                allowlist: [],
+                subscribedIndex: index
+            ),
+            "blocklist"
+        )
     }
 }

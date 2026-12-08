@@ -9,6 +9,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     let extensionManager: SystemExtensionManager
     let extensionClient: ExtensionClient
     let wireGuardManager: WireGuardManager
+    let blocklistManager: BlocklistManager
     let mcpHandler: MCPHandler
     let httpServer: LocalHTTPServer
 
@@ -41,6 +42,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         self.extensionManager = SystemExtensionManager()
         self.extensionClient = ExtensionClient()
         self.wireGuardManager = WireGuardManager()
+        self.blocklistManager = BlocklistManager(ruleStore: store)
         self.mcpHandler = MCPHandler()
         self.httpServer = LocalHTTPServer(
             port: store.currentConfig().mcpPort,
@@ -56,6 +58,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         wireGuardManager.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        blocklistManager.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -89,9 +95,15 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             self.xpcConnected = connected
             if connected {
                 self.syncExtensionState()
+                self.extensionClient.pushSubscribedBlocklist(self.blocklistManager.currentPayload())
                 self.extensionClient.pushAgentConnected(self.sseClientCount > 0)
                 self.refreshSnapshot()
             }
+        }
+
+        blocklistManager.onMergedPayloadUpdated = { [weak self] payload, _ in
+            guard let self else { return }
+            self.extensionClient.pushSubscribedBlocklist(payload)
         }
 
         extensionClient.onPendingFlowReceived = { [weak self] pending in
@@ -269,6 +281,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
                 self?.wireGuardManager.autoConnectIfNeeded(preferredProfile: preferred)
             }
         }
+        blocklistManager.startAutoRefresh()
     }
 
     private func flushAuditDigest() {
@@ -490,6 +503,15 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         vpnDict["auto_connect"] = cfg.vpnAutoConnect
         vpnDict["preferred_profile"] = cfg.vpnPreferredProfile as Any
 
+        let subSummaries: [[String: Any]] = cfg.dns.subscriptions.map { s in
+            [
+                "id": s.id,
+                "name": s.name,
+                "enabled": s.enabled,
+                "domain_count": s.domainCount
+            ]
+        }
+
         return [
             "mode": cfg.mode.rawValue,
             "timeout_fallback": cfg.timeoutFallback.rawValue,
@@ -504,6 +526,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             "dns_doh_url": cfg.dns.dohURL,
             "dns_dot_host": cfg.dns.dotHost,
             "dns_blocklist_count": cfg.dns.blocklist.count,
+            "dns_allowlist_count": cfg.dns.allowlist.count,
+            "dns_subscribed_domains": blocklistManager.currentDomainCount(),
+            "dns_subscriptions": subSummaries,
             "sse_clients": httpServer.sseClientCount,
             "rule_count": ruleStore.allRules().count,
             "active_pending_count": pendingCount,
@@ -671,6 +696,89 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             )
         )
         return result
+    }
+
+    func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any] {
+        func serialize(_ subs: [DNSBlocklistSubscription]) -> [[String: Any]] {
+            let iso = ISO8601DateFormatter()
+            return subs.map { s in
+                var dict: [String: Any] = [
+                    "id": s.id,
+                    "name": s.name,
+                    "url": s.url,
+                    "enabled": s.enabled,
+                    "domain_count": s.domainCount
+                ]
+                if let ts = s.lastUpdatedAt { dict["last_updated_at"] = iso.string(from: ts) }
+                if let err = s.lastError { dict["last_error"] = err }
+                return dict
+            }
+        }
+
+        switch action {
+        case "list":
+            let subs = blocklistManager.currentSubscriptions()
+            return [
+                "total_blocked_domains": blocklistManager.currentDomainCount(),
+                "subscriptions": serialize(subs)
+            ]
+
+        case "enable", "disable":
+            guard let id else {
+                throw BlocklistError.subscriptionNotFound("")
+            }
+            let subs = try blocklistManager.setSubscriptionEnabled(id: id, enabled: action == "enable")
+            return [
+                "updated": id,
+                "enabled": action == "enable",
+                "total_blocked_domains": blocklistManager.currentDomainCount(),
+                "subscriptions": serialize(subs)
+            ]
+
+        case "add":
+            guard let url else {
+                throw BlocklistError.invalidURL("")
+            }
+            let created = try blocklistManager.addSubscription(name: name ?? "", url: url, enabled: true)
+            return [
+                "added": created.id,
+                "name": created.name,
+                "url": created.url,
+                "subscriptions": serialize(blocklistManager.currentSubscriptions())
+            ]
+
+        case "remove":
+            guard let id else {
+                throw BlocklistError.subscriptionNotFound("")
+            }
+            let subs = try blocklistManager.removeSubscription(id: id)
+            return [
+                "removed": id,
+                "total_blocked_domains": blocklistManager.currentDomainCount(),
+                "subscriptions": serialize(subs)
+            ]
+
+        case "refresh":
+            let sem = DispatchSemaphore(value: 0)
+            var mergedCount = 0
+            var errMsg: String?
+            blocklistManager.refreshEnabled(force: true) { count, err in
+                mergedCount = count
+                errMsg = err
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 60)
+            var out: [String: Any] = [
+                "refreshed": true,
+                "total_blocked_domains": mergedCount,
+                "subscriptions": serialize(blocklistManager.currentSubscriptions())
+            ]
+            if let errMsg { out["warning"] = errMsg }
+            return out
+
+        default:
+            throw BlocklistError.downloadFailed("Unknown action '\(action)' (expected list, enable, disable, add, remove, or refresh)")
+        }
     }
 }
 

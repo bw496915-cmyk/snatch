@@ -126,6 +126,14 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
         }
     }
 
+    func pushSubscribedBlocklist(_ data: Data, completion: ((Bool) -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.proxy()?.updateSubscribedBlocklist(data) { ok in
+                completion?(ok)
+            }
+        }
+    }
+
     func pushAgentConnected(_ connected: Bool, completion: ((Bool) -> Void)? = nil) {
         queue.async { [weak self] in
             self?.proxy()?.setAgentConnected(connected) { ok in
