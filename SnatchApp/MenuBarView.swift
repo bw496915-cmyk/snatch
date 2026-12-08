@@ -1,11 +1,61 @@
 import AppKit
 import SwiftUI
 
+// MARK: - pmndre (Poimandres) Theme Tokens (matches ~/dev/pine)
+
+private enum Pmndre {
+    static let bg        = Color(hex: 0x1B1E28)
+    static let surface   = Color(hex: 0x1E212C)
+    static let raised    = Color(hex: 0x232633)
+    static let sunk      = Color(hex: 0x171922)
+    static let side      = Color(hex: 0x13151D)
+    static let line      = Color(hex: 0x2B2E3C)
+    static let lineSoft  = Color(hex: 0x242734)
+    static let text      = Color(hex: 0xD4E0EC)
+    static let textMuted = Color(hex: 0x9CA2C2)
+    static let faint     = Color(hex: 0x707695)
+    static let brand     = Color(hex: 0x5DE4C7) // mint
+    static let onAccent  = Color(hex: 0x171922)
+    static let warn      = Color(hex: 0xFFFAC2) // butter yellow
+    static let bad       = Color(hex: 0xD0679D) // rose
+    static let info      = Color(hex: 0xADD7FF) // ice blue
+    static let plan      = Color(hex: 0x89DDFF) // cyan
+    static let merged    = Color(hex: 0xB794F4) // lavender
+    static let hover     = Color(hex: 0x9CA2C2).opacity(0.11)
+    static let hoverHigh = Color(hex: 0x9CA2C2).opacity(0.18)
+}
+
+private extension Color {
+    init(hex: UInt32, alpha: Double = 1.0) {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
+    }
+}
+
+/// Native macOS frosted glass backing so the popover stays softly translucent
+/// while carrying a deeper pmndre dark tint.
+private struct TranslucentBackdrop: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.appearance = NSAppearance(named: .darkAqua)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
 struct MenuBarView: View {
     @ObservedObject var controller: AppController
     @State private var copiedFeedback = false
     @State private var copiedTokenFeedback = false
     @State private var copyHovered = false
+    @State private var blocklistHovered = false
+    @State private var moreHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -32,7 +82,17 @@ struct MenuBarView: View {
             footerSection
         }
         .padding(14)
-        .frame(width: 344)
+        .frame(width: 348)
+        .background {
+            ZStack {
+                TranslucentBackdrop()
+                Pmndre.side.opacity(0.76)
+            }
+            .ignoresSafeArea()
+        }
+        .foregroundStyle(Pmndre.text)
+        .tint(Pmndre.brand)
+        .preferredColorScheme(.dark)
     }
 
     // MARK: - Header
@@ -43,17 +103,22 @@ struct MenuBarView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(headerAccent.opacity(0.15))
                     .frame(width: 30, height: 30)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(headerAccent.opacity(0.28), lineWidth: 0.5)
+                    )
                 Image(systemName: headerIcon)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(headerAccent)
             }
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("Snatch")
                     .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Pmndre.text)
                 Text(headerSubtitle)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Pmndre.textMuted)
                     .lineLimit(1)
             }
 
@@ -61,7 +126,7 @@ struct MenuBarView: View {
 
             statusBadge(
                 title: controller.xpcConnected ? "Connected" : "Offline",
-                color: controller.xpcConnected ? .green : .orange
+                color: controller.xpcConnected ? Pmndre.brand : Pmndre.warn
             )
         }
     }
@@ -74,10 +139,10 @@ struct MenuBarView: View {
     }
 
     private var headerAccent: Color {
-        if !controller.xpcConnected { return .orange }
-        if controller.config.mode == .allowAll { return .orange }
-        if !controller.pendingFlows.isEmpty { return .orange }
-        return .green
+        if !controller.xpcConnected { return Pmndre.warn }
+        if controller.config.mode == .allowAll { return Pmndre.warn }
+        if !controller.pendingFlows.isEmpty { return Pmndre.warn }
+        return Pmndre.brand
     }
 
     private var headerSubtitle: String {
@@ -118,7 +183,7 @@ struct MenuBarView: View {
             if let wgError = controller.wireGuardManager.lastError { return "WireGuard: \(wgError)" }
             return controller.extensionManager.statusMessage
         }()
-        let tint: Color = isError ? .red : .orange
+        let tint: Color = isError ? Pmndre.bad : Pmndre.warn
 
         return HStack(alignment: .top, spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
@@ -127,16 +192,16 @@ struct MenuBarView: View {
                 .padding(.top, 1)
             Text(text)
                 .font(.system(size: 11))
-                .foregroundStyle(.primary)
+                .foregroundStyle(Pmndre.text)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(tint.opacity(0.25), lineWidth: 0.5)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 0.5)
         )
     }
 
@@ -145,12 +210,14 @@ struct MenuBarView: View {
             controller.extensionManager.activateSystemExtension()
         } label: {
             Label("Install & Activate System Extension", systemImage: "bolt.shield.fill")
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Pmndre.onAccent)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 3)
+                .padding(.vertical, 7)
+                .background(Pmndre.brand, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.regular)
+        .buttonStyle(.plain)
     }
 
     // MARK: - Firewall Mode
@@ -177,12 +244,13 @@ struct MenuBarView: View {
                     set: { controller.setModeFromUI($0) }
                 ),
                 title: { $0.label },
-                tintForSelection: { $0 == .allowAll ? .orange : nil }
+                tintForSelection: { $0 == .allowAll ? Pmndre.warn : nil },
+                foregroundForTintedSelection: { _ in Pmndre.onAccent }
             )
 
             Text(modeDescription(controller.config.mode))
                 .font(.system(size: 11))
-                .foregroundStyle(controller.config.mode == .allowAll ? .orange : .secondary)
+                .foregroundStyle(controller.config.mode == .allowAll ? Pmndre.warn : Pmndre.faint)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 2)
@@ -211,14 +279,14 @@ struct MenuBarView: View {
             HStack(spacing: 6) {
                 Text("PENDING")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.orange)
-                    .tracking(0.6)
+                    .foregroundStyle(Pmndre.warn)
+                    .tracking(0.7)
                 Text("\(controller.pendingFlows.count)")
                     .font(.system(size: 10, weight: .semibold).monospacedDigit())
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Color.orange.opacity(0.18), in: Capsule())
-                    .foregroundStyle(.orange)
+                    .background(Pmndre.warn.opacity(0.16), in: Capsule())
+                    .foregroundStyle(Pmndre.warn)
                 Spacer()
             }
             .padding(.horizontal, 2)
@@ -232,7 +300,7 @@ struct MenuBarView: View {
             if controller.pendingFlows.count > 4 {
                 Text("+\(controller.pendingFlows.count - 4) more waiting")
                     .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Pmndre.faint)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .padding(.horizontal, 2)
             }
@@ -244,48 +312,49 @@ struct MenuBarView: View {
             HStack(spacing: 6) {
                 Text(pending.process.name)
                     .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Pmndre.text)
                     .lineLimit(1)
                 if pending.flowCount > 1 {
                     Text("×\(pending.flowCount)")
                         .font(.system(size: 10, weight: .medium).monospacedDigit())
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.16), in: Capsule())
-                        .foregroundStyle(.orange)
+                        .background(Pmndre.warn.opacity(0.16), in: Capsule())
+                        .foregroundStyle(Pmndre.warn)
                 }
                 Spacer()
                 Text(pending.networkProtocol.uppercased())
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Pmndre.info)
             }
 
             Text(pending.displayTarget)
                 .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Pmndre.textMuted)
                 .lineLimit(1)
                 .truncationMode(.middle)
 
             HStack(spacing: 6) {
-                PendingActionButton(title: "Allow Once", tint: nil) {
+                PendingActionButton(title: "Allow Once", tint: Pmndre.info) {
                     controller.decideFromUI(pending: pending, action: .allow, remember: .once)
                 }
-                PendingActionButton(title: "Always", tint: .green) {
+                PendingActionButton(title: "Always", tint: Pmndre.brand) {
                     controller.decideFromUI(pending: pending, action: .allow, remember: .permanent)
                 }
-                PendingActionButton(title: "Deny", tint: .red) {
+                PendingActionButton(title: "Deny", tint: Pmndre.bad) {
                     controller.decideFromUI(pending: pending, action: .deny, remember: .permanent)
                 }
             }
         }
         .padding(9)
-        .background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .background(Pmndre.warn.opacity(0.07), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.22), lineWidth: 0.5)
+                .strokeBorder(Pmndre.warn.opacity(0.24), lineWidth: 0.5)
         )
     }
 
-    // MARK: - Services Card (Filter, Encrypted DNS, Pine Agent)
+    // MARK: - Services Card (Filter, Encrypted DNS, WireGuard VPN, Pine Agent)
 
     private enum DNSPreset: String, Identifiable, CaseIterable {
         case quad9DoH
@@ -353,9 +422,10 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Network Filter")
                         .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Pmndre.text)
                     Text(filterStatusText)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Pmndre.textMuted)
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -371,7 +441,7 @@ struct MenuBarView: View {
 
             cardDivider
 
-            // Row 2: Encrypted DNS + Full-width upstream switcher
+            // Row 2: Encrypted DNS + Full-width upstream switcher + Blocklists
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     statusDot(
@@ -381,9 +451,10 @@ struct MenuBarView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Encrypted DNS")
                             .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Pmndre.text)
                         Text(dnsSummaryLabel)
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Pmndre.info.opacity(0.9))
                             .lineLimit(1)
                     }
                     Spacer()
@@ -411,17 +482,17 @@ struct MenuBarView: View {
                         }
                     }
                 )
-                .opacity(controller.extensionManager.dnsProxyEnabled ? 1.0 : 0.45)
+                .opacity(controller.extensionManager.dnsProxyEnabled ? 1.0 : 0.4)
                 .disabled(!controller.extensionManager.dnsProxyEnabled)
 
                 // Compact Blocklist Subscriptions bar inside Encrypted DNS
                 HStack(spacing: 6) {
                     Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(Pmndre.faint)
                     Text(blocklistSummaryText)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Pmndre.textMuted)
                         .lineLimit(1)
                     Spacer()
                     if controller.blocklistManager.isRefreshing {
@@ -454,17 +525,25 @@ struct MenuBarView: View {
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.system(size: 8.5, weight: .semibold))
                         }
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(blocklistHovered ? Pmndre.text : Pmndre.textMuted)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .background(
+                            blocklistHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65),
+                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(Pmndre.line.opacity(0.8), lineWidth: 0.5)
+                        )
                     }
                     .menuStyle(.button)
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .onHover { blocklistHovered = $0 }
                 }
-                .opacity(controller.extensionManager.dnsProxyEnabled ? 1.0 : 0.45)
+                .opacity(controller.extensionManager.dnsProxyEnabled ? 1.0 : 0.4)
                 .disabled(!controller.extensionManager.dnsProxyEnabled)
             }
             .padding(.horizontal, 11)
@@ -483,9 +562,10 @@ struct MenuBarView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("WireGuard VPN")
                                 .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Pmndre.text)
                             Text(vpnStatusText)
                                 .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(controller.wireGuardManager.isConnected ? Pmndre.brand.opacity(0.9) : Pmndre.textMuted)
                                 .lineLimit(1)
                         }
                         Spacer()
@@ -533,9 +613,10 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Pine Agent")
                         .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Pmndre.text)
                     Text(pineStatusText)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Pmndre.textMuted)
                 }
                 Spacer()
                 Button {
@@ -552,12 +633,21 @@ struct MenuBarView: View {
                         Text(copiedFeedback ? "Copied" : "Copy Pine Info")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundStyle(copiedFeedback ? .green : .primary)
+                    .foregroundStyle(copiedFeedback ? Pmndre.brand : (copyHovered ? Pmndre.text : Pmndre.textMuted))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(
-                        (copiedFeedback ? Color.green : Color.primary).opacity(copyHovered ? 0.14 : 0.08),
+                        copiedFeedback
+                            ? Pmndre.brand.opacity(0.14)
+                            : (copyHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65)),
                         in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                                copiedFeedback ? Pmndre.brand.opacity(0.35) : Pmndre.line.opacity(0.8),
+                                lineWidth: 0.5
+                            )
                     )
                     .contentShape(Rectangle())
                 }
@@ -567,10 +657,10 @@ struct MenuBarView: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
         }
-        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Pmndre.surface.opacity(0.68), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                .strokeBorder(Pmndre.line.opacity(0.85), lineWidth: 0.5)
         )
     }
 
@@ -612,7 +702,7 @@ struct MenuBarView: View {
 
     private var cardDivider: some View {
         Rectangle()
-            .fill(.primary.opacity(0.07))
+            .fill(Pmndre.lineSoft.opacity(0.95))
             .frame(height: 0.5)
             .padding(.leading, 28)
     }
@@ -621,37 +711,37 @@ struct MenuBarView: View {
 
     private var statsCard: some View {
         HStack(spacing: 0) {
-            statCell("Allowed", value: controller.stats.totalAllowed, accent: nil)
+            statCell("Allowed", value: controller.stats.totalAllowed, accent: Pmndre.brand)
             statDivider
-            statCell("Denied", value: controller.stats.totalDenied, accent: controller.stats.totalDenied > 0 ? .red : nil)
+            statCell("Denied", value: controller.stats.totalDenied, accent: controller.stats.totalDenied > 0 ? Pmndre.bad : Pmndre.text)
             statDivider
-            statCell("DNS", value: controller.stats.totalDNSQueries, accent: nil)
+            statCell("DNS", value: controller.stats.totalDNSQueries, accent: Pmndre.info)
             statDivider
-            statCell("Rules", value: controller.rules.count, accent: nil)
+            statCell("Rules", value: controller.rules.count, accent: Pmndre.text)
         }
         .padding(.vertical, 8)
-        .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Pmndre.surface.opacity(0.68), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                .strokeBorder(Pmndre.line.opacity(0.85), lineWidth: 0.5)
         )
     }
 
     private var statDivider: some View {
         Rectangle()
-            .fill(.primary.opacity(0.08))
+            .fill(Pmndre.line.opacity(0.8))
             .frame(width: 0.5, height: 24)
     }
 
-    private func statCell(_ title: String, value: Int, accent: Color?) -> some View {
+    private func statCell(_ title: String, value: Int, accent: Color) -> some View {
         VStack(spacing: 2) {
             Text(formatCount(value))
                 .font(.system(size: 13, weight: .semibold, design: .monospaced).monospacedDigit())
-                .foregroundStyle(accent ?? .primary)
+                .foregroundStyle(accent)
                 .lineLimit(1)
             Text(title)
                 .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Pmndre.faint)
                 .lineLimit(1)
         }
         .frame(maxWidth: .infinity)
@@ -710,19 +800,27 @@ struct MenuBarView: View {
                     Text("More")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(.secondary)
+                .foregroundStyle(moreHovered ? Pmndre.text : Pmndre.textMuted)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(
+                    moreHovered ? Pmndre.hoverHigh : Pmndre.surface.opacity(0.65),
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Pmndre.line.opacity(0.75), lineWidth: 0.5)
+                )
             }
             .menuStyle(.button)
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+            .onHover { moreHovered = $0 }
 
             Spacer()
 
-            FooterButton(title: "Quit", systemImage: "power") {
+            FooterButton(title: "Quit", systemImage: "power", destructiveHover: true) {
                 NSApplication.shared.terminate(nil)
             }
         }
@@ -741,11 +839,12 @@ struct MenuBarView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(color.opacity(0.14), in: Capsule())
+        .overlay(Capsule().strokeBorder(color.opacity(0.28), lineWidth: 0.5))
         .foregroundStyle(color)
     }
 
     private func statusDot(active: Bool, warning: Bool) -> some View {
-        let color: Color = active ? .green : (warning ? .orange : .secondary.opacity(0.35))
+        let color: Color = active ? Pmndre.brand : (warning ? Pmndre.warn : Pmndre.faint.opacity(0.45))
         return Circle()
             .fill(color)
             .frame(width: 7, height: 7)
@@ -755,21 +854,13 @@ struct MenuBarView: View {
 // MARK: - Full-Width Segmented Controls
 
 private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View where Item.ID: Hashable {
-    @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredID: Item.ID?
 
     let items: [Item]
     @Binding var selection: Item.ID
     let title: (Item) -> String
     var tintForSelection: ((Item.ID) -> Color?) = { _ in nil }
-
-    private var activeFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.18) : Color.white
-    }
-
-    private var activeBorder: Color {
-        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)
-    }
+    var foregroundForTintedSelection: ((Item.ID) -> Color) = { _ in Pmndre.onAccent }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -787,8 +878,8 @@ private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View w
                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
                         .foregroundStyle(
                             isSelected
-                                ? (customTint != nil ? Color.white : Color.primary)
-                                : (isHovered ? Color.primary : Color.secondary)
+                                ? (customTint != nil ? foregroundForTintedSelection(item.id) : Pmndre.brand)
+                                : (isHovered ? Pmndre.text : Pmndre.textMuted)
                         )
                         .lineLimit(1)
                         .minimumScaleFactor(0.9)
@@ -797,15 +888,18 @@ private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View w
                         .background {
                             if isSelected {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(customTint ?? activeFill)
-                                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.10), radius: 1.5, x: 0, y: 0.5)
+                                    .fill(customTint ?? Pmndre.raised)
+                                    .shadow(color: .black.opacity(0.28), radius: 2, x: 0, y: 0.5)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(customTint == nil ? activeBorder : .clear, lineWidth: 0.5)
+                                            .strokeBorder(
+                                                customTint == nil ? Pmndre.brand.opacity(0.30) : .clear,
+                                                lineWidth: 0.5
+                                            )
                                     )
                             } else if isHovered {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(.primary.opacity(0.05))
+                                    .fill(Pmndre.hover)
                             }
                         }
                         .contentShape(Rectangle())
@@ -817,30 +911,21 @@ private struct FullWidthSegmentedControl<Item: Identifiable & Equatable>: View w
             }
         }
         .padding(3)
-        .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        .background(Pmndre.sunk.opacity(0.78), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                .strokeBorder(Pmndre.line.opacity(0.85), lineWidth: 0.5)
         )
     }
 }
 
 private struct FullWidthOptionalSegmentedControl<Item: Identifiable & Equatable>: View where Item.ID: Hashable {
-    @Environment(\.colorScheme) private var colorScheme
     @State private var hoveredID: Item.ID?
 
     let items: [Item]
     let selection: Item?
     let title: (Item) -> String
     let onSelect: (Item) -> Void
-
-    private var activeFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.18) : Color.white
-    }
-
-    private var activeBorder: Color {
-        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08)
-    }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -855,7 +940,7 @@ private struct FullWidthOptionalSegmentedControl<Item: Identifiable & Equatable>
                 } label: {
                     Text(title(item))
                         .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected || isHovered ? Color.primary : Color.secondary)
+                        .foregroundStyle(isSelected ? Pmndre.text : (isHovered ? Pmndre.text : Pmndre.textMuted))
                         .lineLimit(1)
                         .minimumScaleFactor(0.9)
                         .frame(maxWidth: .infinity)
@@ -863,15 +948,15 @@ private struct FullWidthOptionalSegmentedControl<Item: Identifiable & Equatable>
                         .background {
                             if isSelected {
                                 RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(activeFill)
-                                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.22 : 0.08), radius: 1, x: 0, y: 0.5)
+                                    .fill(Pmndre.raised)
+                                    .shadow(color: .black.opacity(0.24), radius: 1.5, x: 0, y: 0.5)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                            .strokeBorder(activeBorder, lineWidth: 0.5)
+                                            .strokeBorder(Pmndre.info.opacity(0.30), lineWidth: 0.5)
                                     )
                             } else if isHovered {
                                 RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                    .fill(.primary.opacity(0.05))
+                                    .fill(Pmndre.hover)
                             }
                         }
                         .contentShape(Rectangle())
@@ -883,17 +968,17 @@ private struct FullWidthOptionalSegmentedControl<Item: Identifiable & Equatable>
             }
         }
         .padding(2.5)
-        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+        .background(Pmndre.sunk.opacity(0.75), in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                .strokeBorder(.primary.opacity(0.07), lineWidth: 0.5)
+                .strokeBorder(Pmndre.line.opacity(0.75), lineWidth: 0.5)
         )
     }
 }
 
 private struct PendingActionButton: View {
     let title: String
-    let tint: Color?
+    let tint: Color
     let action: () -> Void
     @State private var hovered = false
 
@@ -901,12 +986,16 @@ private struct PendingActionButton: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(tint ?? .primary)
+                .foregroundStyle(tint)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4.5)
                 .background(
-                    (tint ?? .primary).opacity(hovered ? 0.18 : 0.10),
+                    tint.opacity(hovered ? 0.22 : 0.12),
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(tint.opacity(hovered ? 0.40 : 0.22), lineWidth: 0.5)
                 )
                 .contentShape(Rectangle())
         }
@@ -918,6 +1007,7 @@ private struct PendingActionButton: View {
 private struct FooterButton: View {
     let title: String
     let systemImage: String
+    var destructiveHover: Bool = false
     let action: () -> Void
     @State private var hovered = false
 
@@ -929,12 +1019,21 @@ private struct FooterButton: View {
                 Text(title)
                     .font(.system(size: 11, weight: .medium))
             }
-            .foregroundStyle(hovered ? .primary : .secondary)
+            .foregroundStyle(hovered ? (destructiveHover ? Pmndre.bad : Pmndre.text) : Pmndre.textMuted)
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(
-                .primary.opacity(hovered ? 0.10 : 0.05),
+                hovered
+                    ? (destructiveHover ? Pmndre.bad.opacity(0.14) : Pmndre.hoverHigh)
+                    : Pmndre.surface.opacity(0.65),
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        hovered && destructiveHover ? Pmndre.bad.opacity(0.32) : Pmndre.line.opacity(0.75),
+                        lineWidth: 0.5
+                    )
             )
             .contentShape(Rectangle())
         }
