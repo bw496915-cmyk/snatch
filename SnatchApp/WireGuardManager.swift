@@ -102,6 +102,39 @@ final class WireGuardManager: ObservableObject {
         ]
     }
 
+    /// Automatically connects the preferred (or first) WireGuard profile on launch if not already active.
+    /// Uses non-interactive sudo only so startup never blocks with an unexpected password dialog.
+    func autoConnectIfNeeded(preferredProfile: String?) {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            let discovered = self.discoverProfiles()
+            guard !discovered.isEmpty, self.wgQuickPath != nil else { return }
+            if let existing = self.detectActiveProfile(among: discovered) {
+                self.syncPublishedState(discovered: discovered, active: existing)
+                return
+            }
+            let target: String
+            if let preferredProfile, discovered.contains(where: { $0.name == preferredProfile }) {
+                target = preferredProfile
+            } else {
+                target = discovered[0].name
+            }
+            DispatchQueue.main.async { self.isBusy = true }
+            do {
+                _ = try self.performToggle(enabled: true, profile: target, interactive: false)
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.lastError = nil
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.isBusy = false
+                    self.lastError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     /// Synchronous toggle used by MCP (never shows a GUI password dialog).
     func setEnabledSync(enabled: Bool, profile requestedProfile: String?) throws -> [String: Any] {
         try performToggle(enabled: enabled, profile: requestedProfile, interactive: false)

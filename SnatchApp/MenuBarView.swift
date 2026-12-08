@@ -288,17 +288,17 @@ struct MenuBarView: View {
     // MARK: - Services Card (Filter, Encrypted DNS, Pine Agent)
 
     private enum DNSPreset: String, Identifiable, CaseIterable {
-        case cloudflareDoH
         case quad9DoH
-        case cloudflareDoT
+        case quad9DoT
+        case cloudflareDoH
 
         var id: String { rawValue }
 
         var label: String {
             switch self {
-            case .cloudflareDoH: return "Cloudflare DoH"
             case .quad9DoH: return "Quad9 DoH"
-            case .cloudflareDoT: return "DoT 1.1.1.1"
+            case .quad9DoT: return "Quad9 DoT"
+            case .cloudflareDoH: return "Cloudflare DoH"
             }
         }
     }
@@ -307,16 +307,16 @@ struct MenuBarView: View {
         let dns = controller.config.dns
         switch dns.upstreamMode {
         case .doh:
-            if dns.dohURL.contains("1.1.1.1") || dns.dohURL.contains("cloudflare-dns.com") {
-                return .cloudflareDoH
-            }
             if dns.dohURL.contains("9.9.9.9") || dns.dohURL.contains("quad9.net") {
                 return .quad9DoH
             }
+            if dns.dohURL.contains("1.1.1.1") || dns.dohURL.contains("cloudflare-dns.com") {
+                return .cloudflareDoH
+            }
             return nil
         case .dot:
-            if dns.dotHost == "1.1.1.1" || dns.dotServerName == "cloudflare-dns.com" {
-                return .cloudflareDoT
+            if dns.dotHost == "9.9.9.9" || dns.dotServerName == "dns.quad9.net" {
+                return .quad9DoT
             }
             return nil
         case .system:
@@ -402,12 +402,12 @@ struct MenuBarView: View {
                     title: { $0.label },
                     onSelect: { preset in
                         switch preset {
-                        case .cloudflareDoH:
-                            controller.setDNSUpstreamFromUI(mode: .doh, dohURL: "https://1.1.1.1/dns-query")
                         case .quad9DoH:
                             controller.setDNSUpstreamFromUI(mode: .doh, dohURL: "https://9.9.9.9/dns-query")
-                        case .cloudflareDoT:
-                            controller.setDNSUpstreamFromUI(mode: .dot, dotHost: "1.1.1.1", dotServerName: "cloudflare-dns.com")
+                        case .quad9DoT:
+                            controller.setDNSUpstreamFromUI(mode: .dot, dotHost: "9.9.9.9", dotServerName: "dns.quad9.net")
+                        case .cloudflareDoH:
+                            controller.setDNSUpstreamFromUI(mode: .doh, dohURL: "https://1.1.1.1/dns-query")
                         }
                     }
                 )
@@ -612,6 +612,17 @@ struct MenuBarView: View {
             }
 
             Menu {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { controller.launchAtLogin },
+                    set: { controller.setLaunchAtLogin($0) }
+                ))
+                if controller.wireGuardManager.isAvailable {
+                    Toggle("Auto-Connect VPN on Launch", isOn: Binding(
+                        get: { controller.config.vpnAutoConnect },
+                        set: { controller.setVPNAutoConnectFromUI($0) }
+                    ))
+                }
+                Divider()
                 Button(copiedTokenFeedback ? "Token Copied!" : "Copy Auth Token") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(controller.ruleStore.bearerToken, forType: .string)

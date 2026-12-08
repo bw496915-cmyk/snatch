@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import ServiceManagement
 import SwiftUI
 
 final class AppController: ObservableObject, SnatchControlDelegate {
@@ -19,6 +20,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     @Published var stats = ExtensionStats()
     @Published var xpcConnected = false
     @Published var sseClientCount = 0
+    @Published var launchAtLogin = false
     @Published var serverError: String?
 
     private let stateLock = NSLock()
@@ -64,6 +66,11 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             }
             return
         }
+
+        if CommandLine.arguments.contains("--enable-login-item") {
+            try? SMAppService.mainApp.register()
+        }
+        self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
 
         wireCallbacks()
         startServices()
@@ -256,6 +263,12 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         auditDigestTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
             self?.flushAuditDigest()
         }
+        if config.vpnAutoConnect {
+            let preferred = config.vpnPreferredProfile
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.wireGuardManager.autoConnectIfNeeded(preferredProfile: preferred)
+            }
+        }
     }
 
     private func flushAuditDigest() {
@@ -323,7 +336,36 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     }
 
     func setVPNFromUI(enabled: Bool, profile: String? = nil) {
+        if enabled, let target = profile ?? wireGuardManager.selectedProfile {
+            config = ruleStore.updateConfig { $0.vpnPreferredProfile = target }
+        }
         wireGuardManager.setEnabledFromUI(enabled: enabled, profile: profile)
+    }
+
+    func setVPNAutoConnectFromUI(_ enabled: Bool) {
+        let updated = ruleStore.updateConfig { cfg in
+            cfg.vpnAutoConnect = enabled
+            if enabled, cfg.vpnPreferredProfile == nil {
+                cfg.vpnPreferredProfile = wireGuardManager.activeProfile ?? wireGuardManager.selectedProfile
+            }
+        }
+        config = updated
+        if enabled && !wireGuardManager.isConnected {
+            wireGuardManager.autoConnectIfNeeded(preferredProfile: updated.vpnPreferredProfile)
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            serverError = "Login item error: \(error.localizedDescription)"
+        }
+        launchAtLogin = (SMAppService.mainApp.status == .enabled)
     }
 
     func decideFromUI(pending: PendingFlow, action: RuleAction, remember: RulePersistence) {
@@ -444,12 +486,17 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         let pendingCount = pendingFlows.count
         stateLock.unlock()
 
+        var vpnDict = wireGuardManager.statusDictionary()
+        vpnDict["auto_connect"] = cfg.vpnAutoConnect
+        vpnDict["preferred_profile"] = cfg.vpnPreferredProfile as Any
+
         return [
             "mode": cfg.mode.rawValue,
             "timeout_fallback": cfg.timeoutFallback.rawValue,
             "tcp_timeout_seconds": cfg.tcpTimeoutSeconds,
             "udp_timeout_seconds": cfg.udpTimeoutSeconds,
             "allow_apple_platform_binaries": cfg.allowApplePlatformBinaries,
+            "launch_at_login": SMAppService.mainApp.status == .enabled,
             "xpc_connected": xpcConnected,
             "filter_running": currentStats.filterRunning,
             "dns_proxy_running": currentStats.dnsProxyRunning,
@@ -467,7 +514,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             "total_dns_queries": currentStats.totalDNSQueries,
             "total_dns_blocked": currentStats.totalDNSBlocked,
             "dns_cache_entries": currentStats.dnsCacheEntries,
-            "vpn": wireGuardManager.statusDictionary()
+            "vpn": vpnDict
         ]
     }
 
@@ -606,7 +653,12 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     }
 
     func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any] {
-        let result = try wireGuardManager.setEnabledSync(enabled: enabled, profile: profile)
+        var result = try wireGuardManager.setEnabledSync(enabled: enabled, profile: profile)
+        if enabled, let active = result["active_profile"] as? String {
+            let updated = ruleStore.updateConfig { $0.vpnPreferredProfile = active }
+            DispatchQueue.main.async { self.config = updated }
+        }
+        result["auto_connect"] = ruleStore.currentConfig().vpnAutoConnect
         struct VPNEvent: Encodable {
             let connected: Bool
             let active_profile: String?

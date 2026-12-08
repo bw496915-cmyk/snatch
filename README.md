@@ -7,8 +7,8 @@ Snatch puts a fast, in-memory Swift data plane in macOS's Network Extension fram
 ## Highlights
 
 - **3-Tier Smart Guard firewall (`NEFilterDataProvider`):** Microsecond rule matching by code-signing ID, Apple Team ID, binary path/prefix, domain/wildcard, IP/CIDR, port, and protocol — with TLS ClientHello SNI and HTTP `Host` peeking plus `KERN_PROCARGS2` command-line inspection.
-- **Encrypted DNS (`NEDNSProxyProvider`):** System-wide DoH (RFC 8484) and DoT (TLS:853) in the same System Extension process, feeding an in-memory IP→domain cache directly to the firewall, with per-domain `NXDOMAIN` blocking and local/split-DNS passthrough (`.local`, Tailscale MagicDNS, etc.).
-- **Generic WireGuard VPN control:** Auto-discovers standard `wg-quick` `.conf` profiles (Mullvad, IVPN, ProtonVPN, self-hosted) with a menu bar toggle, multi-profile switcher, and `snatch_set_vpn` MCP tool — without ever reading private keys.
+- **Encrypted DNS (`NEDNSProxyProvider`):** System-wide DoH (RFC 8484, defaults to Swiss non-profit Quad9 `9.9.9.9`) and DoT (TLS:853) in the same System Extension process, feeding an in-memory IP→domain cache directly to the firewall, with per-domain `NXDOMAIN` blocking and local/split-DNS passthrough (`.local`, Tailscale MagicDNS, etc.).
+- **Generic WireGuard VPN control & Login Item:** Auto-discovers standard `wg-quick` `.conf` profiles (Mullvad, IVPN, ProtonVPN, self-hosted) with a menu bar toggle, multi-profile switcher, optional **Auto-Connect VPN on Launch** + **Launch at Login** (`SMAppService`), and `snatch_set_vpn` MCP tool — without ever reading private keys.
 - **Zero-deadlock Pine integration:** Immutable anti-deadlock rules, automatic fail-open if no SSE agent is attached, per-process storm coalescing, and debounced `pending_batch` + `audit_digest` SSE streams.
 - **Little Snitch 6 rule importer:** Migrate existing allow/deny rules, `via` CLI rules, and DNS encryption exceptions in one command.
 

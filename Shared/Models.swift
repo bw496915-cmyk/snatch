@@ -226,9 +226,9 @@ public struct DNSConfig: Codable, Equatable, Sendable {
     public init(
         enabled: Bool = true,
         upstreamMode: DNSUpstreamMode = .doh,
-        dohURL: String = "https://1.1.1.1/dns-query",
-        dotHost: String = "1.1.1.1",
-        dotServerName: String = "cloudflare-dns.com",
+        dohURL: String = "https://9.9.9.9/dns-query",
+        dotHost: String = "9.9.9.9",
+        dotServerName: String = "dns.quad9.net",
         dotPort: UInt16 = 853,
         blocklist: [String] = [],
         bypassLocalDomains: [String] = ["local", "lan", "home.arpa", "internal", "localhost"]
@@ -252,6 +252,8 @@ public struct SnatchConfig: Codable, Equatable, Sendable {
     public var allowApplePlatformBinaries: Bool
     public var dns: DNSConfig
     public var mcpPort: UInt16
+    public var vpnAutoConnect: Bool
+    public var vpnPreferredProfile: String?
 
     public init(
         mode: FirewallMode = .smartGuard,
@@ -260,7 +262,9 @@ public struct SnatchConfig: Codable, Equatable, Sendable {
         udpTimeoutSeconds: Double = SharedConstants.defaultUDPPauseTimeout,
         allowApplePlatformBinaries: Bool = true,
         dns: DNSConfig = DNSConfig(),
-        mcpPort: UInt16 = SharedConstants.defaultMCPPort
+        mcpPort: UInt16 = SharedConstants.defaultMCPPort,
+        vpnAutoConnect: Bool = false,
+        vpnPreferredProfile: String? = nil
     ) {
         self.mode = mode
         self.timeoutFallback = timeoutFallback
@@ -269,6 +273,21 @@ public struct SnatchConfig: Codable, Equatable, Sendable {
         self.allowApplePlatformBinaries = allowApplePlatformBinaries
         self.dns = dns
         self.mcpPort = mcpPort
+        self.vpnAutoConnect = vpnAutoConnect
+        self.vpnPreferredProfile = vpnPreferredProfile
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.mode = try c.decodeIfPresent(FirewallMode.self, forKey: .mode) ?? .smartGuard
+        self.timeoutFallback = try c.decodeIfPresent(TimeoutFallback.self, forKey: .timeoutFallback) ?? .deny
+        self.tcpTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .tcpTimeoutSeconds) ?? SharedConstants.defaultTCPPauseTimeout
+        self.udpTimeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .udpTimeoutSeconds) ?? SharedConstants.defaultUDPPauseTimeout
+        self.allowApplePlatformBinaries = try c.decodeIfPresent(Bool.self, forKey: .allowApplePlatformBinaries) ?? true
+        self.dns = try c.decodeIfPresent(DNSConfig.self, forKey: .dns) ?? DNSConfig()
+        self.mcpPort = try c.decodeIfPresent(UInt16.self, forKey: .mcpPort) ?? SharedConstants.defaultMCPPort
+        self.vpnAutoConnect = try c.decodeIfPresent(Bool.self, forKey: .vpnAutoConnect) ?? false
+        self.vpnPreferredProfile = try c.decodeIfPresent(String.self, forKey: .vpnPreferredProfile)
     }
 }
 
