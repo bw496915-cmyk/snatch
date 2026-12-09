@@ -14,7 +14,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_HARDENED_RUNTIME: YES
     GENERATE_INFOPLIST_FILE: NO
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "3"
     OTHER_LDFLAGS: "$(inherited) -lbsm"
 
 targets:
@@ -25,6 +25,8 @@ targets:
       - path: Shared
       - path: SnatchApp
       - path: scripts/snatch-mcp-stdio.py
+        buildPhase: resources
+      - path: SnatchApp/Resources/AppIcon.icns
         buildPhase: resources
     settings:
       base:

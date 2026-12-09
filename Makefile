@@ -3,7 +3,7 @@ DERIVED := build/DerivedData
 APP_SRC := $(DERIVED)/Build/Products/Debug/Snatch.app
 APP_DST := /Applications/Snatch.app
 
-.PHONY: generate build test install run clean
+.PHONY: generate build test install run release clean
 
 generate:
 	xcodegen generate
@@ -22,6 +22,9 @@ install: build
 
 run: install
 	open "$(APP_DST)"
+
+release:
+	./scripts/release.sh
 
 clean:
 	rm -rf build Snatch.xcodeproj
