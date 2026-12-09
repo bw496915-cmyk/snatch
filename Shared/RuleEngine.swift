@@ -98,16 +98,16 @@ public enum RuleEngine {
         }
 
         // 3. Optional baseline: allow Apple platform binaries unless explicitly denied above.
-        // Suspicious platform binaries (system curl/bash/python3/osascript, unsigned-path or
-        // raw-IP flows) must NOT take this fast path: returning nil lets the caller apply
-        // Smart Guard tiering (pause & ask) instead of silently allowing them.
-        if config.allowApplePlatformBinaries && process.isPlatformBinary && process.teamID == nil
-            && smartGuardSuspicionReason(
-                process: process,
-                remoteIP: remoteIP,
-                remoteHostname: remoteHostname,
-                remotePort: remotePort
-            ) == nil {
+        // Exclude system shells/script interpreters (curl, bash, python3, osascript, ...)
+        // and binaries executed from suspicious user-writable locations (/tmp, Downloads, ...)
+        // so Smart Guard still pauses & asks on them, while letting routine Apple system
+        // daemons (including UDP / non-standard-port daemons like APNs, FaceTime, iCloud)
+        // stay on the 0ms fast path.
+        if config.allowApplePlatformBinaries
+            && process.isPlatformBinary
+            && process.teamID == nil
+            && !isScriptOrShell(process)
+            && !isSuspiciousExecutionPath(process.path) {
             return RuleEvaluationResult(action: .allow, reason: "apple_platform_binary")
         }
 
@@ -181,7 +181,7 @@ public enum RuleEngine {
     /// where each registrable name can be registered by anyone (`foo.github.io`).
     /// This is a curated subset of the Public Suffix List, not the full PSL: the
     /// invariant it guarantees is that we never emit `*.<public suffix>` itself.
-    private static let multiLabelPublicSuffixes: Set<String> = [
+    private static let twoLabelPublicSuffixes: Set<String> = [
         // ccTLD second-level registrations
         "co.uk", "org.uk", "ac.uk", "gov.uk", "sch.uk", "me.uk", "net.uk",
         "com.au", "net.au", "org.au", "edu.au", "gov.au",
@@ -198,22 +198,35 @@ public enum RuleEngine {
         // anyone-can-register private suffixes
         "github.io", "gitlab.io", "bitbucket.io",
         "herokuapp.com", "vercel.app", "netlify.app", "pages.dev",
-        "web.app", "firebaseapp.com", "appspot.com", "s3.amazonaws.com",
+        "web.app", "firebaseapp.com", "appspot.com",
         "azurewebsites.net", "cloudfront.net",
     ]
 
+    /// Three-label public suffixes whose registrable domain is four labels deep
+    /// (e.g. `mybucket.s3.amazonaws.com` under `s3.amazonaws.com`).
+    private static let threeLabelPublicSuffixes: Set<String> = [
+        "s3.amazonaws.com",
+    ]
+
     /// Number of trailing labels that form the registrable domain for `parts`:
-    /// 3 when the last two labels are a known multi-label public suffix, else 2.
+    /// 4 for known three-label public suffixes, 3 for known two-label public
+    /// suffixes, else 2.
     private static func registrableLabelCount(_ parts: [Substring]) -> Int {
         guard parts.count >= 2 else { return parts.count }
+        if parts.count >= 3 {
+            let lastThree = "\(parts[parts.count - 3]).\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+            if threeLabelPublicSuffixes.contains(lastThree) {
+                return 4
+            }
+        }
         let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
-        return multiLabelPublicSuffixes.contains(lastTwo) ? 3 : 2
+        return twoLabelPublicSuffixes.contains(lastTwo) ? 3 : 2
     }
 
     /// The registrable domain of a hostname, suffix-aware:
     /// "api.example.co.uk" -> "example.co.uk", "a.b.c.example.com" -> "example.com".
     /// Returns the input unchanged when it has fewer labels than that, or when it
-    /// *is* itself a known public suffix (e.g. "github.io", "co.uk").
+    /// *is* itself a known public suffix (e.g. "github.io", "co.uk", "s3.amazonaws.com").
     public static func registrableDomainName(for hostname: String) -> String {
         let clean = normalizeDomain(hostname)
         let parts = clean.split(separator: ".")
@@ -224,9 +237,9 @@ public enum RuleEngine {
     }
 
     /// Converts a hostname like "api.sub.anthropic.com" into "*.anthropic.com" for domain_wildcard decisions.
-    /// Suffix-aware, so it never produces "*.co.uk" or "*.github.io": when the input
-    /// is at (or above) its registrable domain the wildcard is built from that domain,
-    /// and a bare public suffix is returned unwildcarded.
+    /// Suffix-aware, so it never produces "*.co.uk", "*.github.io", or "*.s3.amazonaws.com":
+    /// when the input is at (or above) its registrable domain the wildcard is built from
+    /// that domain, and a bare public suffix is returned unwildcarded.
     public static func wildcardDomain(for hostname: String) -> String {
         let clean = normalizeDomain(hostname)
         let parts = clean.split(separator: ".")
@@ -234,8 +247,6 @@ public enum RuleEngine {
         let count = registrableLabelCount(parts)
         guard parts.count >= count else { return clean }
         let registrable = parts.suffix(count).joined(separator: ".")
-        // Input was exactly the public suffix itself (e.g. "github.io"): never wildcard it.
-        if parts.count == count, multiLabelPublicSuffixes.contains(clean) { return clean }
         return "*.\(registrable)"
     }
 
@@ -335,6 +346,37 @@ public enum RuleEngine {
         return scriptOrShellBinaries.contains(nameLower) || nameLower.hasPrefix("python3.")
     }
 
+    /// True for binaries executed from user-writable staging/drop locations.
+    /// Shared by the Smart Guard classifier and the platform-binary fast path.
+    private static func isSuspiciousExecutionPath(_ path: String) -> Bool {
+        let pathLower = path.lowercased()
+        return pathLower.hasPrefix("/tmp/")
+            || pathLower.hasPrefix("/private/tmp/")
+            || pathLower.hasPrefix("/var/tmp/")
+            || pathLower.contains("/downloads/")
+            || pathLower.contains("/desktop/")
+            || pathLower.contains("/.cache/")
+            || pathLower.contains("/.local/")
+    }
+
+    /// Returns true when any active, non-expired deny rule matching `process`
+    /// constrains a domain. Used by the filter to avoid short-circuiting a broad
+    /// allow before TLS SNI / HTTP Host peeking can reveal a denied domain.
+    public static func hasApplicableDomainDenyRule(
+        process: ProcessIdentity,
+        rules: [FirewallRule],
+        now: Date = Date()
+    ) -> Bool {
+        for rule in rules {
+            guard rule.enabled, !rule.isExpired(at: now), rule.action == .deny else { continue }
+            guard let domain = rule.host.domain, !domain.isEmpty else { continue }
+            if matchesProcess(rule.process, identity: process) {
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Smart Guard Risk Classifier (Tier 1 / Tier 2 / Tier 3)
 
     private static let scriptOrShellBinaries: Set<String> = [
@@ -379,13 +421,7 @@ public enum RuleEngine {
         let pathLower = process.path.lowercased()
 
         // 1. Suspicious execution directory (/tmp, Downloads, Desktop, hidden dot-folders)
-        if pathLower.hasPrefix("/tmp/")
-            || pathLower.hasPrefix("/private/tmp/")
-            || pathLower.hasPrefix("/var/tmp/")
-            || pathLower.contains("/downloads/")
-            || pathLower.contains("/desktop/")
-            || pathLower.contains("/.cache/")
-            || pathLower.contains("/.local/") {
+        if isSuspiciousExecutionPath(process.path) {
             return "suspicious_path"
         }
 
@@ -416,6 +452,8 @@ public enum RuleEngine {
             || process.path.hasPrefix("/System/")
             || process.path.hasPrefix("/Library/")
             || process.path.hasPrefix("/usr/")
+            || process.path.hasPrefix("/bin/")
+            || process.path.hasPrefix("/sbin/")
             || process.path.hasPrefix("/opt/homebrew/")
         if !inTrustedLocation {
             return "untrusted_install_location"

@@ -89,29 +89,55 @@ final class FilterDataProvider: NEFilterDataProvider {
 
         let (config, rules, agentConnected) = ExtensionCore.shared.currentConfigAndRules()
 
+        let isTCP = socketFlow.socketProtocol == IPPROTO_TCP
+        let needsPeek = RuleEngine.needsHostnamePeek(
+            knownHostname: hostname,
+            hostnameSource: hostnameSource,
+            isTCP: isTCP
+        )
+        // Do not let unverified DNS-cache attribution decide TCP domain rules
+        // sight-unseen: shared CDN IPs make IP->name ambiguous until TLS SNI
+        // or HTTP Host confirms the target hostname.
+        let evalHostname = needsPeek ? nil : hostname
+
         if let eval = RuleEngine.evaluate(
             process: process,
             remoteIP: remoteIP,
-            remoteHostname: hostname,
+            remoteHostname: evalHostname,
             remotePort: remotePort,
             networkProtocol: proto,
             rules: rules,
             config: config
         ) {
-            if eval.reason != "loopback_fastpath" && eval.reason != "snatch_self" && eval.reason != "pine_control_plane" {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
-                    process: process,
-                    remoteIP: remoteIP,
-                    remoteHostname: hostname,
-                    hostnameSource: hostnameSource,
-                    remotePort: remotePort,
-                    networkProtocol: proto,
-                    action: eval.action == .allow ? "allowed" : "denied",
-                    matchedRuleID: eval.matchedRule?.id,
-                    reason: eval.reason
-                ))
+            let isUnconditionalFastPath =
+                eval.reason == "loopback_fastpath"
+                || eval.reason == "snatch_self"
+                || eval.reason == "pine_control_plane"
+                || eval.reason == "mode_allow_all"
+
+            // If a broader allow matched without a confirmed hostname, still peek
+            // when a domain-scoped deny rule applies to this process.
+            let deferForDomainDeny = needsPeek
+                && !isUnconditionalFastPath
+                && eval.action == .allow
+                && RuleEngine.hasApplicableDomainDenyRule(process: process, rules: rules)
+
+            if !deferForDomainDeny {
+                if eval.reason != "loopback_fastpath" && eval.reason != "snatch_self" && eval.reason != "pine_control_plane" {
+                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                        process: process,
+                        remoteIP: remoteIP,
+                        remoteHostname: hostname,
+                        hostnameSource: hostnameSource,
+                        remotePort: remotePort,
+                        networkProtocol: proto,
+                        action: eval.action == .allow ? "allowed" : "denied",
+                        matchedRuleID: eval.matchedRule?.id,
+                        reason: eval.reason
+                    ))
+                }
+                return eval.action == .allow ? .allow() : .drop()
             }
-            return eval.action == .allow ? .allow() : .drop()
         }
 
         // Fail-open when in ask_pine mode with no Pine agent subscribed over SSE so the Mac never stalls.
@@ -130,13 +156,8 @@ final class FilterDataProvider: NEFilterDataProvider {
         }
 
         // Peek the first outbound chunk (TLS SNI / HTTP Host) when the hostname is
-        // unknown or only DNS-cache-attributed. Cache attribution must not decide
-        // rules sight-unseen: shared CDN IPs make IP->name mappings ambiguous.
-        if RuleEngine.needsHostnamePeek(
-            knownHostname: hostname,
-            hostnameSource: hostnameSource,
-            isTCP: socketFlow.socketProtocol == IPPROTO_TCP
-        ) {
+        // unknown or only DNS-cache-attributed.
+        if needsPeek {
             let ctx = PeekFlowContext(
                 process: process,
                 remoteIP: remoteIP,
@@ -178,9 +199,10 @@ final class FilterDataProvider: NEFilterDataProvider {
         var hostnameSource: String?
 
         // Accumulate across chunks: a TLS ClientHello (or HTTP head) split over
-        // several TCP segments must still yield its hostname. Parsing the first
-        // chunk alone let a sender evade domain rules by segmenting writes.
-        let peekState: (bytes: Int, growth: Int, chunks: Int) = peekQueue.sync {
+        // several TCP segments must still yield its hostname. Non-TLS / non-HTTP
+        // protocols never enter multi-chunk peeking, and bytes are held (passBytes: 0)
+        // until a verdict is reached so zero bytes leave the host before evaluation.
+        let peekState: (buffer: Data, growth: Int, chunks: Int) = peekQueue.sync {
             let before = ctx.buffer.count
             ctx.buffer = PeekAccumulation.splicedBuffer(existing: ctx.buffer, chunk: readBytes, readOffset: offset)
             ctx.chunkCount += 1
@@ -191,24 +213,17 @@ final class FilterDataProvider: NEFilterDataProvider {
                 hostname = httpHost
                 hostnameSource = "http_host"
             }
-            return (ctx.buffer.count, ctx.buffer.count - before, ctx.chunkCount)
+            return (ctx.buffer, ctx.buffer.count - before, ctx.chunkCount)
         }
 
-        if hostname == nil && PeekAccumulation.shouldContinuePeeking(bufferBytes: peekState.bytes, chunkCount: peekState.chunks) {
-            // Pass the bytes newly delivered by this call through and peek the
-            // next chunk(s). passBytes is per-call (growth), matching the
-            // documented "pass a chunk" semantics and every sample's
-            // passBytes: readBytes.count usage — a cumulative total would
-            // exceed the current chunk from round 2 onward. (Multi-round
-            // peeking on NEFilterDataVerdict is the pass+peek factory, imported
-            // by Clang as the passBytes:peekBytes: initializer.)
-            // Bytes already passed cannot be recalled, but a partial ClientHello/
-            // request head is inert at the peer: dropping later still prevents a
-            // completed handshake/request, whereas deciding now would be blind.
-            // On-device split-hello verification remains outstanding.
+        if hostname == nil && PeekAccumulation.shouldContinuePeeking(
+            buffer: peekState.buffer,
+            growth: peekState.growth,
+            chunkCount: peekState.chunks
+        ) {
             return NEFilterDataVerdict(
-                passBytes: PeekAccumulation.passBytes(newBytes: peekState.growth, chunkCount: readBytes.count),
-                peekBytes: max(1, PeekAccumulation.maxPeekBytes - peekState.bytes)
+                passBytes: 0,
+                peekBytes: PeekAccumulation.maxPeekBytes
             )
         }
 
@@ -219,6 +234,58 @@ final class FilterDataProvider: NEFilterDataProvider {
             hostnameSource = "dns_cache"
         }
 
+        return decideAfterPeek(
+            flow: flow,
+            ctx: ctx,
+            hostname: hostname,
+            hostnameSource: hostnameSource,
+            allowPause: true
+        )
+    }
+
+    override func handleOutboundDataComplete(for flow: NEFilterFlow) -> NEFilterDataVerdict {
+        // Snapshot the buffer inside the same sync that unregisters the context,
+        // so a racing handleOutboundData call cannot mutate it while we read.
+        let removed: (context: PeekFlowContext, buffer: Data)? = peekQueue.sync {
+            guard let ctx = peekContexts.removeValue(forKey: flow.identifier) else { return nil }
+            return (ctx, ctx.buffer)
+        }
+        // A context still registered at complete time means outbound EOF arrived
+        // while we were still holding a partial TLS/HTTP header (passBytes: 0).
+        // Evaluate rules/mode instead of blindly allowing so denied/suspicious
+        // flows never slip through on half-close.
+        if let removed, !removed.buffer.isEmpty {
+            let ctx = removed.context
+            var hostname: String?
+            var hostnameSource: String?
+            if let sni = TLSSNIParser.extractSNI(from: removed.buffer) {
+                hostname = sni
+                hostnameSource = "tls_sni"
+            } else if let httpHost = HTTPHostParser.extractHost(from: removed.buffer) {
+                hostname = httpHost
+                hostnameSource = "http_host"
+            } else if let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
+                hostname = cached
+                hostnameSource = "dns_cache"
+            }
+            return decideAfterPeek(
+                flow: flow,
+                ctx: ctx,
+                hostname: hostname,
+                hostnameSource: hostnameSource,
+                allowPause: false
+            )
+        }
+        return .allow()
+    }
+
+    private func decideAfterPeek(
+        flow: NEFilterFlow,
+        ctx: PeekFlowContext,
+        hostname: String?,
+        hostnameSource: String?,
+        allowPause: Bool
+    ) -> NEFilterDataVerdict {
         let (config, rules, agentConnected) = ExtensionCore.shared.currentConfigAndRules()
 
         if let eval = RuleEngine.evaluate(
@@ -291,6 +358,19 @@ final class FilterDataProvider: NEFilterDataProvider {
                     ))
                     return .allow()
                 }
+                guard allowPause else {
+                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                        process: ctx.process,
+                        remoteIP: ctx.remoteIP,
+                        remoteHostname: hostname,
+                        hostnameSource: hostnameSource,
+                        remotePort: ctx.remotePort,
+                        networkProtocol: ctx.networkProtocol,
+                        action: "denied",
+                        reason: "peek_incomplete:\(risk)"
+                    ))
+                    return .drop()
+                }
                 ExtensionCore.shared.enqueuePausedFlow(
                     provider: self,
                     flow: flow,
@@ -331,6 +411,19 @@ final class FilterDataProvider: NEFilterDataProvider {
                 ))
                 return .allow()
             }
+            guard allowPause else {
+                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    process: ctx.process,
+                    remoteIP: ctx.remoteIP,
+                    remoteHostname: hostname,
+                    hostnameSource: hostnameSource,
+                    remotePort: ctx.remotePort,
+                    networkProtocol: ctx.networkProtocol,
+                    action: "denied",
+                    reason: "peek_incomplete"
+                ))
+                return .drop()
+            }
             ExtensionCore.shared.enqueuePausedFlow(
                 provider: self,
                 flow: flow,
@@ -344,45 +437,6 @@ final class FilterDataProvider: NEFilterDataProvider {
             )
             return .pause()
         }
-    }
-
-    override func handleOutboundDataComplete(for flow: NEFilterFlow) -> NEFilterDataVerdict {
-        // Snapshot the buffer inside the same sync that unregisters the context,
-        // so a racing handleOutboundData call cannot mutate it while we read.
-        let removed: (context: PeekFlowContext, buffer: Data)? = peekQueue.sync {
-            guard let ctx = peekContexts.removeValue(forKey: flow.identifier) else { return nil }
-            return (ctx, ctx.buffer)
-        }
-        // A context still registered at complete time means we peeked bytes but
-        // never reached a decision (e.g. half-close after a partial ClientHello).
-        // Record it instead of letting the flow vanish from the audit trail:
-        // undecided is observable state, not a silent allow.
-        if let removed, !removed.buffer.isEmpty {
-            let ctx = removed.context
-            var hostname: String?
-            var hostnameSource: String?
-            if let sni = TLSSNIParser.extractSNI(from: removed.buffer) {
-                hostname = sni
-                hostnameSource = "tls_sni"
-            } else if let httpHost = HTTPHostParser.extractHost(from: removed.buffer) {
-                hostname = httpHost
-                hostnameSource = "http_host"
-            } else if let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
-                hostname = cached
-                hostnameSource = "dns_cache"
-            }
-            ExtensionCore.shared.recordConnection(ConnectionEvent(
-                process: ctx.process,
-                remoteIP: ctx.remoteIP,
-                remoteHostname: hostname,
-                hostnameSource: hostnameSource,
-                remotePort: ctx.remotePort,
-                networkProtocol: ctx.networkProtocol,
-                action: "allowed",
-                reason: "peek_incomplete"
-            ))
-        }
-        return .allow()
     }
 
     // MARK: - Helpers

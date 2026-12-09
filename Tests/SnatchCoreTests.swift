@@ -468,22 +468,39 @@ final class SnatchCoreTests: XCTestCase {
             )
         }
 
-        // A routine platform binary still fast-paths.
+        // A routine platform binary still fast-paths — including UDP / non-standard-port
+        // system daemons (APNs, FaceTime, iCloud, /sbin tools) so they never flood Pine.
         let benign = ProcessIdentity(
-            pid: 43, path: "/usr/bin/true", name: "true",
-            signingID: "com.apple.true", teamID: nil, isPlatformBinary: true
+            pid: 43, path: "/System/Library/PrivateFrameworks/ApplePushService.framework/apsd", name: "apsd",
+            signingID: "com.apple.apsd", teamID: nil, isPlatformBinary: true
         )
         let benignEval = RuleEngine.evaluate(
             process: benign,
-            remoteIP: "203.0.113.9",
-            remoteHostname: "example.com",
-            remotePort: 443,
-            networkProtocol: "tcp",
+            remoteIP: "17.57.144.1",
+            remoteHostname: nil,
+            remotePort: 16384,
+            networkProtocol: "udp",
             rules: [],
             config: cfg
         )
         XCTAssertEqual(benignEval?.action, .allow)
         XCTAssertEqual(benignEval?.reason, "apple_platform_binary")
+
+        // A platform binary copied into /tmp must not take the fast path.
+        let staged = ProcessIdentity(
+            pid: 44, path: "/tmp/staged-apple-bin", name: "staged-apple-bin",
+            signingID: "com.apple.true", teamID: nil, isPlatformBinary: true
+        )
+        let stagedEval = RuleEngine.evaluate(
+            process: staged,
+            remoteIP: "203.0.113.9",
+            remoteHostname: "evil.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            rules: [],
+            config: cfg
+        )
+        XCTAssertNil(stagedEval, "Platform binary executed from /tmp must not take the fast path")
     }
 
     // MARK: - Regression: public-suffix-aware wildcard domains
@@ -498,10 +515,16 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertEqual(RuleEngine.wildcardDomain(for: "foo.github.io"), "*.foo.github.io")
         XCTAssertEqual(RuleEngine.wildcardDomain(for: "github.io"), "github.io")
         XCTAssertEqual(RuleEngine.wildcardDomain(for: "co.uk"), "co.uk")
+        // Three-label public suffix (s3.amazonaws.com) must never wildcard the suffix itself.
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "s3.amazonaws.com"), "s3.amazonaws.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "mybucket.s3.amazonaws.com"), "*.mybucket.s3.amazonaws.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "sub.mybucket.s3.amazonaws.com"), "*.mybucket.s3.amazonaws.com")
 
         XCTAssertEqual(RuleEngine.registrableDomain(for: "edge.api.slack.com"), "slack.com")
         XCTAssertEqual(RuleEngine.registrableDomain(for: "edge.api.example.co.uk"), "example.co.uk")
         XCTAssertEqual(RuleEngine.registrableDomain(for: "foo.github.io"), "foo.github.io")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "sub.mybucket.s3.amazonaws.com"), "mybucket.s3.amazonaws.com")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "s3.amazonaws.com"), "s3.amazonaws.com")
     }
 
     // MARK: - Hardening regressions
@@ -744,18 +767,62 @@ final class SnatchCoreTests: XCTestCase {
         let redelivered = PeekAccumulation.splicedBuffer(existing: Data(full.prefix(20)), chunk: full, readOffset: 0)
         XCTAssertEqual(redelivered, full)
 
-        // Continue-peeking caps.
-        XCTAssertTrue(PeekAccumulation.shouldContinuePeeking(bufferBytes: 10, chunkCount: 1))
-        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(bufferBytes: PeekAccumulation.maxPeekBytes, chunkCount: 1))
-        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(bufferBytes: 10, chunkCount: PeekAccumulation.maxPeekChunks))
+        // Continue-peeking caps & protocol gating:
+        // - Partial TLS ClientHello continues peeking while growing and under caps.
+        let partialTLS = Data(full.prefix(10))
+        XCTAssertTrue(PeekAccumulation.shouldContinuePeeking(buffer: partialTLS, growth: 10, chunkCount: 1))
+        // - Zero growth stops immediately (prevents spin-loop on re-delivered buffers).
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: partialTLS, growth: 0, chunkCount: 1))
+        // - Caps on chunk count and total bytes stop peeking.
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: partialTLS, growth: 10, chunkCount: PeekAccumulation.maxPeekChunks))
+        let oversizedTLS = Data([0x16, 0x03, 0x01, 0x20, 0x00, 0x01]) + Data(repeating: 0, count: PeekAccumulation.maxPeekBytes)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: oversizedTLS, growth: 10, chunkCount: 1))
+
+        // - Partial HTTP request head continues peeking until headers finish.
+        let partialHTTP = Data("GET /index.html HTTP/1.1\r\n".utf8)
+        XCTAssertTrue(PeekAccumulation.shouldContinuePeeking(buffer: partialHTTP, growth: partialHTTP.count, chunkCount: 1))
+        let completeHTTPNoHost = Data("GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n".utf8)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: completeHTTPNoHost, growth: completeHTTPNoHost.count, chunkCount: 1))
+
+        // - Non-TLS / non-HTTP protocols (raw TCP exfil, SSH banner) stop on chunk 1
+        //   so zero bytes are held/passed unnecessarily and rules evaluate immediately.
+        let rawExfil = Data("exfil=super-secret-api-key".utf8)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: rawExfil, growth: rawExfil.count, chunkCount: 1))
+        let sshBanner = Data("SSH-2.0-OpenSSH_9.9\r\n".utf8)
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(buffer: sshBanner, growth: sshBanner.count, chunkCount: 1))
     }
 
-    func testPassBytesClamp() {
-        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 10, chunkCount: 10), 10)
-        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 3, chunkCount: 10), 3)
-        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 25, chunkCount: 10), 10) // clamped to chunk
-        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: -5, chunkCount: 10), 0)
-        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 5, chunkCount: 0), 0)
+    func testHasApplicableDomainDenyRule() {
+        let app = ProcessIdentity(
+            pid: 77, path: "/Applications/Example.app/Contents/MacOS/Example",
+            name: "Example", signingID: "com.example.app", teamID: "TEAM123"
+        )
+        let otherApp = ProcessIdentity(
+            pid: 78, path: "/Applications/Other.app/Contents/MacOS/Other",
+            name: "Other", signingID: "com.other.app", teamID: "TEAM999"
+        )
+        let allowDomain = FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(signingID: "com.example.app"),
+            host: HostMatcher(domain: "good.cdn.com"),
+            persistence: .permanent
+        )
+        let denyDomain = FirewallRule(
+            action: .deny,
+            process: ProcessMatcher(signingID: "com.example.app"),
+            host: HostMatcher(domain: "evil.cdn.com"),
+            persistence: .permanent
+        )
+        let denyAnyHost = FirewallRule(
+            action: .deny,
+            process: ProcessMatcher(signingID: "com.example.app"),
+            host: HostMatcher(ip: "198.51.100.1"),
+            persistence: .permanent
+        )
+
+        XCTAssertFalse(RuleEngine.hasApplicableDomainDenyRule(process: app, rules: [allowDomain, denyAnyHost]))
+        XCTAssertTrue(RuleEngine.hasApplicableDomainDenyRule(process: app, rules: [allowDomain, denyDomain]))
+        XCTAssertFalse(RuleEngine.hasApplicableDomainDenyRule(process: otherApp, rules: [denyDomain]))
     }
 
     func testInspectBinaryRejectsOversizedFile() throws {

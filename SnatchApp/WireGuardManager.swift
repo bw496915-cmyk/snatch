@@ -365,6 +365,7 @@ final class WireGuardManager: ObservableObject {
                 }
                 drained.signal()
             }
+            reader.qualityOfService = Thread.current.qualityOfService
             reader.start()
             proc.waitUntilExit()
             // Bounded grace: if a grandchild holds the pipe open after the child

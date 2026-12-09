@@ -341,19 +341,63 @@ public enum PeekAccumulation {
         return existing + chunk.dropFirst(overlap)
     }
 
-    /// Whether another peek round is worthwhile: nothing parsed yet (caller checks),
-    /// buffer and chunk count both under their caps.
-    public static func shouldContinuePeeking(bufferBytes: Int, chunkCount: Int) -> Bool {
-        bufferBytes < maxPeekBytes && chunkCount < maxPeekChunks
+    /// Returns true only when `buffer` could still become a complete TLS ClientHello
+    /// or HTTP request head if more outbound chunks arrive. Non-TLS / non-HTTP
+    /// traffic (SSH, raw TCP, custom binary protocols) returns false so it is
+    /// decided immediately on chunk 1 with zero bytes leaked onto the wire.
+    public static func couldBeIncompleteProtocolHeader(_ buffer: Data) -> Bool {
+        guard !buffer.isEmpty else { return true }
+        return couldBeIncompleteTLSClientHello(buffer) || couldBeIncompleteHTTPRequest(buffer)
     }
 
-    /// Defensive clamp for the passBytes verdict argument: never negative and
-    /// never more than the current chunk delivered. (Whether the framework
-    /// expects per-call or cumulative passBytes remains device-unverified;
-    /// per-call growth is the reading consistent with the samples, and this
-    /// clamp keeps the argument within the current chunk either way.)
-    public static func passBytes(newBytes: Int, chunkCount: Int) -> Int {
-        max(0, min(newBytes, max(0, chunkCount)))
+    private static func couldBeIncompleteTLSClientHello(_ buffer: Data) -> Bool {
+        let bytes = [UInt8](buffer)
+        // Byte 0: TLS Handshake record content type (0x16)
+        guard bytes[0] == 0x16 else { return false }
+        // Byte 1: TLS record major version (0x03 covers SSL 3.0 through TLS 1.3)
+        if bytes.count >= 2, bytes[1] != 0x03 { return false }
+        // Byte 2: TLS record minor version (0x00 .. 0x04)
+        if bytes.count >= 3, bytes[2] > 0x04 { return false }
+        // Byte 5: HandshakeType ClientHello (0x01)
+        if bytes.count >= 6, bytes[5] != 0x01 { return false }
+        // If we already hold the full first TLS record and SNI extraction returned nil,
+        // more chunks cannot reveal an SNI in this record.
+        if bytes.count >= 5 {
+            let recordLen = (Int(bytes[3]) << 8) | Int(bytes[4])
+            if recordLen == 0 || bytes.count >= 5 + recordLen {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static let httpMethodPrefixes: [String] = [
+        "GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT "
+    ]
+
+    private static func couldBeIncompleteHTTPRequest(_ buffer: Data) -> Bool {
+        for b in buffer {
+            let ok = (b >= 0x20 && b <= 0x7E) || b == 0x0D || b == 0x0A || b == 0x09
+            if !ok { return false }
+        }
+        guard let text = String(data: buffer, encoding: .ascii) else { return false }
+        if text.contains("\r\n\r\n") || text.contains("\n\n") {
+            return false
+        }
+        return httpMethodPrefixes.contains { method in
+            text.hasPrefix(method) || method.hasPrefix(text)
+        }
+    }
+
+    /// Whether another peek round is worthwhile: nothing parsed yet (caller checks),
+    /// the buffer grew on this call (prevents spin-loops on re-delivered buffers),
+    /// bytes still look like an incomplete TLS ClientHello or HTTP request head,
+    /// and both buffer size and chunk count remain under their caps.
+    public static func shouldContinuePeeking(buffer: Data, growth: Int, chunkCount: Int) -> Bool {
+        growth > 0
+            && buffer.count < maxPeekBytes
+            && chunkCount < maxPeekChunks
+            && couldBeIncompleteProtocolHeader(buffer)
     }
 }
 
