@@ -60,6 +60,12 @@ public enum ProcessInspector {
         guard fm.fileExists(atPath: path) else {
             return BinaryInspectionResult(path: path, exists: false, error: "File does not exist")
         }
+        // Hashing must never run on devices/FIFOs/sockets: /dev/zero would stream
+        // forever and /dev/stdin would block. Only regular files are inspectable.
+        let fileType = (try? fm.attributesOfItem(atPath: path))?[.type] as? FileAttributeType
+        guard fileType == .typeRegular else {
+            return BinaryInspectionResult(path: path, exists: true, error: "Not a regular file")
+        }
 
         let url = URL(fileURLWithPath: path)
         let sha256 = computeSHA256(url: url)

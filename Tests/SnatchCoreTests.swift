@@ -495,4 +495,57 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertEqual(RuleEngine.registrableDomain(for: "edge.api.example.co.uk"), "example.co.uk")
         XCTAssertEqual(RuleEngine.registrableDomain(for: "foo.github.io"), "foo.github.io")
     }
+
+    // MARK: - Hardening regressions
+
+    func testWeakTokenFileIsRejectedAndRegenerated() throws {
+        // Acceptance predicate: exactly 64 hex chars, never all-zero.
+        XCTAssertTrue(RuleStore.isAcceptableToken(String(repeating: "a1", count: 32)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(String(repeating: "a", count: 32)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(String(repeating: "0", count: 64)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(String(repeating: "z", count: 64)))
+        XCTAssertFalse(RuleStore.isAcceptableToken(""))
+
+        // A weak planted token file must not become the bearer token.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-token-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let planted = String(repeating: "a", count: 32)
+        try planted.write(to: tmpDir.appendingPathComponent("token"), atomically: true, encoding: .utf8)
+        let store = RuleStore(directory: tmpDir)
+        XCTAssertNotEqual(store.bearerToken, planted)
+        XCTAssertTrue(RuleStore.isAcceptableToken(store.bearerToken))
+
+        // A well-formed token is preserved across restarts (positive control).
+        let valid = String(repeating: "b2", count: 32)
+        let tmpDir2 = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-token-test2-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir2) }
+        try FileManager.default.createDirectory(at: tmpDir2, withIntermediateDirectories: true)
+        try valid.write(to: tmpDir2.appendingPathComponent("token"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(RuleStore(directory: tmpDir2).bearerToken, valid)
+    }
+
+    func testInspectBinaryRejectsNonRegularFiles() {
+        // /dev/zero and /dev/null must be refused up front, not hashed forever.
+        for path in ["/dev/zero", "/dev/null"] {
+            let result = ProcessInspector.inspectBinaryOnDisk(path: path)
+            XCTAssertTrue(result.exists, "\(path) exists")
+            XCTAssertNil(result.sha256, "\(path) must not be hashed")
+            XCTAssertNotNil(result.error, "\(path) must produce an error")
+        }
+        let missing = ProcessInspector.inspectBinaryOnDisk(path: "/nonexistent/snatch-nope")
+        XCTAssertFalse(missing.exists)
+    }
+
+    func testPendingFlowIDHasFullUUIDEntropy() {
+        var seen = Set<String>()
+        for _ in 0..<1000 {
+            let id = SharedConstants.makePendingFlowID()
+            XCTAssertEqual(id.count, 41) // "flow-" + full 36-char UUID
+            XCTAssertTrue(id.hasPrefix("flow-"))
+            XCTAssertNotNil(UUID(uuidString: String(id.dropFirst(5))))
+            seen.insert(id)
+        }
+        XCTAssertEqual(seen.count, 1000)
+    }
 }

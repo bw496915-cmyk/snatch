@@ -391,7 +391,10 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             }
 
             let now = Date()
-            let pendingID = "flow-\(UUID().uuidString.prefix(8).lowercased())"
+            var pendingID = SharedConstants.makePendingFlowID()
+            while self.pendingByID[pendingID] != nil {
+                pendingID = SharedConstants.makePendingFlowID()
+            }
             let pending = PendingFlow(
                 id: pendingID,
                 createdAt: now,

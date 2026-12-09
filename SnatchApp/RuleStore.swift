@@ -251,16 +251,32 @@ public final class RuleStore {
         return try? JSONCodec.makeDecoder().decode([FirewallRule].self, from: data)
     }
 
+    /// The only token shape this app issues or accepts: 32 random bytes as
+    /// 64 hex characters, never all-zero. Anything else on disk (weak,
+    /// truncated, non-hex, or degenerate) is treated as absent and replaced.
+    public static func isAcceptableToken(_ token: String) -> Bool {
+        guard token.count == 64, token.allSatisfy({ $0.isHexDigit }) else { return false }
+        return token.contains(where: { $0 != "0" })
+    }
+
     private static func loadOrCreateToken(at url: URL) -> String {
         if let existing = try? String(contentsOf: url, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           existing.count >= 32 {
+           isAcceptableToken(existing) {
             return existing
         }
 
         var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        // Fail closed: an unchecked CSPRNG failure here would issue the
+        // predictable all-zero token as the full-control bearer credential.
+        guard status == errSecSuccess else {
+            fatalError("Snatch: SecRandomCopyBytes failed (\(status)); refusing to issue a token")
+        }
         let token = bytes.map { String(format: "%02x", $0) }.joined()
+        guard isAcceptableToken(token) else {
+            fatalError("Snatch: generated token failed validation; refusing to issue it")
+        }
         try? token.write(to: url, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         return token
