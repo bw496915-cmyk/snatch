@@ -83,7 +83,12 @@ final class BlocklistManager: ObservableObject {
     private let logger = Logger(subsystem: SharedConstants.appBundleID, category: "blocklists")
     private let ruleStore: RuleStore
     private let cacheDir: URL
-    private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.blocklists", qos: .utility)
+    /// Downloads/refreshes. Concurrent so a long download (semaphore wait up to
+    /// 50s per list) cannot head-of-line block rebuilds behind it.
+    private let workQueue = DispatchQueue(label: "dev.drcmda.snatch.blocklists", qos: .utility, attributes: .concurrent)
+    /// Serializes payload rebuilds (merge + push to extension) so concurrent
+    /// rebuild requests cannot push out-of-order payloads.
+    private let rebuildQueue = DispatchQueue(label: "dev.drcmda.snatch.blocklists.rebuild", qos: .utility)
     private let stateLock = NSLock()
     private var refreshTimer: Timer?
 
@@ -109,9 +114,7 @@ final class BlocklistManager: ObservableObject {
         self.subscriptions = initialSubs
 
         // Load any previously cached lists immediately so protection is instant on launch.
-        workQueue.async { [weak self] in
-            self?.rebuildMergedPayload()
-        }
+        scheduleRebuild()
     }
 
     func startAutoRefresh() {
@@ -167,9 +170,7 @@ final class BlocklistManager: ObservableObject {
         if needsDownload {
             refreshEnabled(force: false)
         } else {
-            workQueue.async { [weak self] in
-                self?.rebuildMergedPayload()
-            }
+            scheduleRebuild()
         }
         return updated
     }
@@ -234,9 +235,7 @@ final class BlocklistManager: ObservableObject {
         DispatchQueue.main.async {
             self.subscriptions = updated
         }
-        workQueue.async { [weak self] in
-            self?.rebuildMergedPayload()
-        }
+        scheduleRebuild()
         return updated
     }
 
@@ -346,8 +345,23 @@ final class BlocklistManager: ObservableObject {
         return domains.count
     }
 
+    /// Synchronous rebuild on the serial rebuild queue (used by refreshEnabled,
+    /// which needs the resulting count for its completion callback).
     @discardableResult
     private func rebuildMergedPayload() -> Int {
+        rebuildQueue.sync { performRebuild() }
+    }
+
+    /// Fire-and-forget rebuild for external triggers; never queues behind a
+    /// long download on workQueue.
+    private func scheduleRebuild() {
+        rebuildQueue.async { [weak self] in
+            _ = self?.performRebuild()
+        }
+    }
+
+    /// Must only run on rebuildQueue.
+    private func performRebuild() -> Int {
         let subs = ruleStore.currentConfig().dns.subscriptions
         var merged = Set<String>()
 

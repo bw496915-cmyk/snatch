@@ -30,6 +30,29 @@ def load_token() -> str:
         return ""
 
 
+def post_once(line: str, token: str):
+    """One forwarding attempt. Returns (status, body); status 0 = transport error."""
+    req = urllib.request.Request(
+        MCP_URL,
+        data=line.encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, resp.read().decode("utf-8").strip()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace").strip()
+    except Exception as exc:  # transport error: surface on stderr like before
+        sys.stderr.write(f"snatch-mcp-stdio error: {exc}\n")
+        sys.stderr.flush()
+        return 0, ""
+
+
 def main() -> int:
     token = load_token()
     if not token:
@@ -40,28 +63,24 @@ def main() -> int:
         line = raw_line.strip()
         if not line:
             continue
-        req = urllib.request.Request(
-            MCP_URL,
-            data=line.encode("utf-8"),
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body = resp.read().decode("utf-8").strip()
-                if body:
-                    sys.stdout.write(body + "\n")
-                    sys.stdout.flush()
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace").strip()
-            sys.stderr.write(f"snatch-mcp-stdio HTTP {exc.code}: {err_body}\n")
-            sys.stderr.flush()
-        except Exception as exc:
-            sys.stderr.write(f"snatch-mcp-stdio error: {exc}\n")
+        status, body = post_once(line, token)
+        if status == 401:
+            # The server may have regenerated its token (e.g. a rejected weak
+            # token file replaced at launch). Reload once and retry if changed;
+            # env-supplied tokens reload to themselves, so this is a no-op for
+            # Pine-secrets setups and the 401 then surfaces as before.
+            refreshed = load_token()
+            if refreshed and refreshed != token:
+                token = refreshed
+                status, body = post_once(line, token)
+        if status == 200:
+            if body:
+                sys.stdout.write(body + "\n")
+                sys.stdout.flush()
+        elif status == 202:
+            pass  # notification accepted, no response body (unchanged)
+        elif status:
+            sys.stderr.write(f"snatch-mcp-stdio HTTP {status}: {body}\n")
             sys.stderr.flush()
     return 0
 

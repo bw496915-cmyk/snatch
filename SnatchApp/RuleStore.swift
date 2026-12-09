@@ -1,7 +1,9 @@
 import Foundation
 import Security
+import os.log
 
 public final class RuleStore {
+    private static let logger = Logger(subsystem: SharedConstants.appBundleID, category: "rulestore")
     public let configDirectory: URL
     private let configFileURL: URL
     private let rulesFileURL: URL
@@ -26,13 +28,19 @@ public final class RuleStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         self.immutableRules = RuleStore.defaultImmutableRules()
-        self.config = RuleStore.loadConfig(from: configFileURL) ?? SnatchConfig()
-        self.permanentRules = RuleStore.loadRules(from: rulesFileURL) ?? []
+        // Corrupt files are quarantined (renamed aside, byte-identical) by the
+        // loaders, never silently overwritten with defaults. safeToSave is false
+        // only if quarantine itself failed, in which case the original is left
+        // untouched for manual recovery.
+        let loadedConfig = RuleStore.loadConfig(from: configFileURL)
+        self.config = loadedConfig.value ?? SnatchConfig()
+        let loadedRules = RuleStore.loadRules(from: rulesFileURL)
+        self.permanentRules = loadedRules.value ?? []
         self.bearerToken = RuleStore.loadOrCreateToken(at: tokenFileURL)
 
         // Ensure config and rules files exist on disk on first launch
-        saveConfigLocked()
-        saveRulesLocked()
+        if loadedConfig.safeToSave { saveConfigLocked() }
+        if loadedRules.safeToSave { saveRulesLocked() }
     }
 
     // MARK: - Default Anti-Deadlock Rules
@@ -95,10 +103,10 @@ public final class RuleStore {
 
     public func reloadFromDisk() -> (SnatchConfig, [FirewallRule]) {
         queue.sync {
-            if let loadedCfg = RuleStore.loadConfig(from: configFileURL) {
+            if let loadedCfg = RuleStore.loadConfig(from: configFileURL).value {
                 self.config = loadedCfg
             }
-            if let loadedRules = RuleStore.loadRules(from: rulesFileURL) {
+            if let loadedRules = RuleStore.loadRules(from: rulesFileURL).value {
                 self.permanentRules = loadedRules
             }
             return (self.config, self.immutableRules + self.permanentRules + self.sessionRules)
@@ -230,25 +238,61 @@ public final class RuleStore {
     // MARK: - Persistence Helpers
 
     private func saveConfigLocked() {
-        if let data = try? JSONCodec.makeEncoder().encode(config) {
-            try? data.write(to: configFileURL, options: .atomic)
+        do {
+            let data = try JSONCodec.makeEncoder().encode(config)
+            try data.write(to: configFileURL, options: .atomic)
+        } catch {
+            Self.logger.error("Failed to save config: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     private func saveRulesLocked() {
-        if let data = try? JSONCodec.makeEncoder().encode(permanentRules) {
-            try? data.write(to: rulesFileURL, options: .atomic)
+        do {
+            let data = try JSONCodec.makeEncoder().encode(permanentRules)
+            try data.write(to: rulesFileURL, options: .atomic)
+        } catch {
+            Self.logger.error("Failed to save rules: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    private static func loadConfig(from url: URL) -> SnatchConfig? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONCodec.makeDecoder().decode(SnatchConfig.self, from: data)
+    /// Moves a corrupt persistence file aside byte-identical so its contents stay
+    /// recoverable by hand. Returns true when the original path is now safe to
+    /// write fresh state to (quarantined, or the move was unnecessary), false
+    /// when the original must be left untouched.
+    private static func quarantineCorruptFile(at url: URL) -> Bool {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let base = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        let destName = ext.isEmpty ? "\(base).corrupt-\(stamp)" : "\(base).corrupt-\(stamp).\(ext)"
+        let dest = url.deletingLastPathComponent().appendingPathComponent(destName)
+        do {
+            try FileManager.default.moveItem(at: url, to: dest)
+            logger.error("Quarantined corrupt \(url.lastPathComponent, privacy: .public) to \(destName, privacy: .public); starting from defaults")
+            return true
+        } catch {
+            logger.error("Could not quarantine corrupt \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public); leaving it untouched")
+            return false
+        }
     }
 
-    private static func loadRules(from url: URL) -> [FirewallRule]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONCodec.makeDecoder().decode([FirewallRule].self, from: data)
+    /// - value: decoded value, or nil when the file is missing/corrupt.
+    /// - safeToSave: false only when a corrupt file could not be quarantined.
+    private static func loadConfig(from url: URL) -> (value: SnatchConfig?, safeToSave: Bool) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return (nil, true) }
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONCodec.makeDecoder().decode(SnatchConfig.self, from: data) {
+            return (decoded, true)
+        }
+        return (nil, quarantineCorruptFile(at: url))
+    }
+
+    private static func loadRules(from url: URL) -> (value: [FirewallRule]?, safeToSave: Bool) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return (nil, true) }
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONCodec.makeDecoder().decode([FirewallRule].self, from: data) {
+            return (decoded, true)
+        }
+        return (nil, quarantineCorruptFile(at: url))
     }
 
     /// The only token shape this app issues or accepts: 32 random bytes as

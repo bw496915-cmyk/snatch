@@ -288,7 +288,7 @@ final class WireGuardManager: ObservableObject {
         }
 
         // 1. Try non-interactive passwordless sudo first (instant if /etc/sudoers.d/snatch-wireguard is installed)
-        let (code, output) = runProcess(
+        let (code, output) = Self.runProcess(
             executable: "/usr/bin/sudo",
             arguments: ["-n", wgQuick, action, profile],
             environment: ["PATH": Self.safePathEnv]
@@ -313,7 +313,7 @@ final class WireGuardManager: ObservableObject {
         // 2. Interactive UI fallback: macOS native administrator prompt (Touch ID / password)
         let shellCmd = "PATH=\(Self.safePathEnv) \(wgQuick) \(action) \(profile)"
         let script = "do shell script \"\(shellCmd)\" with administrator privileges"
-        let (osaCode, osaOutput) = runProcess(
+        let (osaCode, osaOutput) = Self.runProcess(
             executable: "/usr/bin/osascript",
             arguments: ["-e", script],
             environment: nil
@@ -327,7 +327,12 @@ final class WireGuardManager: ObservableObject {
         }
     }
 
-    private func runProcess(executable: String, arguments: [String], environment: [String: String]?) -> (Int32, String) {
+    /// Runs a child process capturing combined stdout/stderr. The pipe is drained
+    /// on a reader thread *while* the child runs: waiting first and reading after
+    /// deadlocks once output exceeds the 64 KB pipe buffer (child blocks writing,
+    /// parent blocks in waitUntilExit). Internal (not private) so tests can
+    /// exercise the >64 KB case with a stub executable.
+    static func runProcess(executable: String, arguments: [String], environment: [String: String]?) -> (Int32, String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -341,9 +346,16 @@ final class WireGuardManager: ObservableObject {
         proc.standardError = pipe
         do {
             try proc.run()
+            let drained = DispatchSemaphore(value: 0)
+            var captured = Data()
+            let reader = Thread {
+                captured = pipe.fileHandleForReading.readDataToEndOfFile()
+                drained.signal()
+            }
+            reader.start()
             proc.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let text = String(data: data, encoding: .utf8) ?? ""
+            drained.wait()
+            let text = String(data: captured, encoding: .utf8) ?? ""
             return (proc.terminationStatus, text)
         } catch {
             return (-1, error.localizedDescription)

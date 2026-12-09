@@ -25,6 +25,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     @Published var serverError: String?
 
     private let stateLock = NSLock()
+    /// Guarded by stateLock. Prevents overlapping snapshot fetches from stacking
+    /// up behind a backlogged extension state queue (see refreshSnapshot).
+    private var snapshotInFlight = false
+    private var snapshotGeneration = 0
     private let batchQueue = DispatchQueue(label: "dev.drcmda.snatch.batch")
     private var batchWorkItem: DispatchWorkItem?
     private var lastBatchSentAt: Date = .distantPast
@@ -140,11 +144,8 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             if self.recentConnections.count > SharedConstants.maxConnectionLogEntries {
                 self.recentConnections.removeFirst(self.recentConnections.count - SharedConstants.maxConnectionLogEntries)
             }
-            if event.action.contains("allowed") {
-                self.stats.totalAllowed += 1
-            } else {
-                self.stats.totalDenied += 1
-            }
+            // Stats are single-sourced from the extension snapshot (refreshSnapshot):
+            // incrementing here as well double-counted and then flapped on overwrite.
             if event.reason == "smart_guard_tier2_audit" {
                 let targetHost = event.remoteHostname.map { RuleEngine.registrableDomain(for: $0) } ?? event.remoteIP
                 let key = "\(event.process.stableKey)|\(targetHost)"
@@ -176,9 +177,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             if self.recentDNS.count > SharedConstants.maxDNSLogEntries {
                 self.recentDNS.removeFirst(self.recentDNS.count - SharedConstants.maxDNSLogEntries)
             }
-            self.stats.totalDNSQueries += 1
             if entry.action == "blocked" {
-                self.stats.totalDNSBlocked += 1
                 self.httpServer.broadcastEvent(name: "dns_blocked", id: entry.id.uuidString, payload: entry)
             }
             self.stateLock.unlock()
@@ -315,9 +314,33 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     }
 
     func refreshSnapshot() {
-        guard xpcConnected else { return }
+        stateLock.lock()
+        guard xpcConnected, !snapshotInFlight else {
+            stateLock.unlock()
+            return
+        }
+        snapshotInFlight = true
+        snapshotGeneration += 1
+        let generation = snapshotGeneration
+        stateLock.unlock()
+
+        // Safety reset: if the XPC connection dies mid-call the reply may never
+        // arrive, which would otherwise wedge snapshot refresh forever.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            if self.snapshotGeneration == generation {
+                self.snapshotInFlight = false
+            }
+            self.stateLock.unlock()
+        }
+
         extensionClient.fetchSnapshot { [weak self] snap in
-            guard let self, let snap else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            self.snapshotInFlight = false
+            self.stateLock.unlock()
+            guard let snap else { return }
             DispatchQueue.main.async {
                 self.stateLock.lock()
                 self.stats = snap.stats
@@ -391,7 +414,11 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             reason: "user_ui",
             decidedBy: "user"
         )
-        _ = try? applyDecision(decision, viaMCP: false)
+        // applyDecision waits (bounded) on the XPC reply semaphore; never block
+        // the main/UI thread on it.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = try? self?.applyDecision(decision, viaMCP: false)
+        }
     }
 
     func pineSetupInstructions() -> String {
@@ -603,17 +630,32 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     func mcpDecideBatch(_ decisions: [FlowDecision]) throws -> [String: Any] {
         var results: [[String: Any]] = []
         var rulesAdded = 0
+        var failures: [[String: Any]] = []
         for decision in decisions {
-            let res = try applyDecision(decision, viaMCP: true)
-            if res["created_rule_id"] != nil {
-                rulesAdded += 1
+            // Per-item isolation: one bad decision (e.g. guardrail rejection)
+            // must neither abort the remaining batch nor hide the ones that
+            // already applied. Previously the first throw discarded all results
+            // after earlier decisions had already taken effect.
+            do {
+                let res = try applyDecision(decision, viaMCP: true)
+                if res["created_rule_id"] != nil {
+                    rulesAdded += 1
+                }
+                results.append(res)
+            } catch {
+                failures.append([
+                    "id": decision.pendingID,
+                    "action": decision.action.rawValue,
+                    "error": error.localizedDescription
+                ])
             }
-            results.append(res)
         }
         return [
             "resolved": results.count,
             "rules_added": rulesAdded,
-            "results": results
+            "failed": failures.count,
+            "results": results,
+            "failures": failures
         ]
     }
 
@@ -767,7 +809,17 @@ final class AppController: ObservableObject, SnatchControlDelegate {
                 errMsg = err
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + 60)
+            let waitResult = sem.wait(timeout: .now() + 60)
+            if waitResult == .timedOut {
+                // Honest timeout: previously this reported refreshed=true with
+                // mergedCount=0, indistinguishable from an empty blocklist.
+                return [
+                    "refreshed": false,
+                    "warning": "refresh did not finish within 60s; it may still complete in the background",
+                    "total_blocked_domains": blocklistManager.currentDomainCount(),
+                    "subscriptions": serialize(blocklistManager.currentSubscriptions())
+                ]
+            }
             var out: [String: Any] = [
                 "refreshed": true,
                 "total_blocked_domains": mergedCount,

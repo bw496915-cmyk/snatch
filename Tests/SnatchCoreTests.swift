@@ -588,4 +588,60 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertFalse(exact.exceededLimit)
         XCTAssertEqual(exact.data.count, 4)
     }
+
+    // MARK: - Deeper-audit regressions
+
+    func testCorruptRulesFileIsQuarantinedNotOverwritten() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-quarantine-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let corrupt = "{ corrupt !! not json"
+        try corrupt.write(to: tmpDir.appendingPathComponent("rules.json"), atomically: false, encoding: .utf8)
+
+        let store = RuleStore(directory: tmpDir)
+        // Defaults adopted in memory…
+        XCTAssertEqual(store.allRules().filter { !$0.immutable }.count, 0)
+        // …but the corrupt bytes survive verbatim in a quarantine sibling…
+        let files = try FileManager.default.contentsOfDirectory(atPath: tmpDir.path)
+        let quarantined = try XCTUnwrap(files.first { $0.contains(".corrupt-") })
+        let preserved = try String(contentsOf: tmpDir.appendingPathComponent(quarantined), encoding: .utf8)
+        XCTAssertEqual(preserved, corrupt)
+        // …and rules.json itself is now valid, freshly-written state.
+        let fresh = try String(contentsOf: tmpDir.appendingPathComponent("rules.json"), encoding: .utf8)
+        XCTAssertNotEqual(fresh, corrupt)
+    }
+
+    func testReconnectBackoffDelays() {
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 0), 3)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 1), 6)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 2), 12)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 3), 24)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 4), 48)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 5), 60)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: 20), 60)
+        XCTAssertEqual(ExtensionClient.reconnectDelaySeconds(attempt: -1), 3)
+    }
+
+    func testSendDecisionCompletesPromptlyWithoutConnection() {
+        // No XPC connection was ever opened: completion must fire (false)
+        // promptly instead of being silently dropped.
+        let client = ExtensionClient()
+        let done = expectation(description: "sendDecision completes without connection")
+        client.sendDecision(FlowDecision(pendingID: "flow-none", action: .allow)) { ok in
+            XCTAssertFalse(ok)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2.0)
+    }
+
+    func testRunProcessDrainsLargeOutput() {
+        // >64 KB of child output deadlocks a wait-then-read parent (full pipe).
+        let (code, output) = WireGuardManager.runProcess(
+            executable: "/usr/bin/python3",
+            arguments: ["-c", "print('x' * 200000)"],
+            environment: nil
+        )
+        XCTAssertEqual(code, 0)
+        XCTAssertEqual(output.count, 200001) // payload + trailing newline
+    }
 }
