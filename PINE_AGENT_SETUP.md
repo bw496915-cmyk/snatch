@@ -5,7 +5,7 @@ Hand this document to `main` to create and wire up a dedicated `snatch` firewall
 ## How Smart Guard Works (Why It Never Floods Pine)
 
 Snatch defaults to **`smart_guard`** mode (3 tiers):
-- **Tier 1 (Fast-path, 0ms, no events):** Existing/imported rules, Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (`node .../pine/bin/pine.js`, `~/.pine/`, Pine desktop).
+- **Tier 1 (Fast-path, 0ms, no events):** Existing/imported rules, non-script Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (binaries inside `Pine.app`, or helpers whose kernel-reported responsible app is `Pine.app` — command lines and `~/.pine/` paths confer nothing). System shells/interpreters (`/usr/bin/curl`, `/bin/bash`, `osascript`, …) are **not** Tier 1 even though they are platform binaries; they fall through to the tiers below.
 - **Tier 2 (Silent Allow + Quiet Async Audit):** Signed apps in `/Applications` (and signed VPN extensions like Tailscale) on standard ports flow immediately with **zero pausing**. Each newly seen `(app, base_domain)` is deduplicated and sent quietly in an `audit_digest` SSE event (max once every 45s) so the agent can curate rules or block telemetry in the background.
 - **Tier 3 (Pause & Ask Pine — high signal only):** Only genuinely suspicious outbound flows pause and fire `pending_batch`:
   - Unsigned or ad-hoc signed binaries

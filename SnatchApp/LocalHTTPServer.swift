@@ -182,7 +182,20 @@ final class LocalHTTPServer {
                     }
                 }
 
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                // Validate Content-Length strictly: a negative or oversized value must
+                // never reach the body slice below (negative traps the process).
+                var contentLength = 0
+                if let rawCL = headers["content-length"] {
+                    guard let parsed = Int(rawCL), parsed >= 0 else {
+                        self.sendResponse(connection, status: "400 Bad Request", contentType: "text/plain", body: Data("Invalid Content-Length".utf8))
+                        return
+                    }
+                    guard parsed <= 4 * 1024 * 1024 else {
+                        self.sendResponse(connection, status: "413 Payload Too Large", contentType: "text/plain", body: Data("Payload too large".utf8))
+                        return
+                    }
+                    contentLength = parsed
+                }
                 let bodyStart = headerRange.upperBound
                 let availableBody = accumulated.count - bodyStart
 
@@ -195,6 +208,10 @@ final class LocalHTTPServer {
                     return
                 }
 
+                guard bodyStart + contentLength <= accumulated.count else {
+                    connection.cancel()
+                    return
+                }
                 let body = Data(accumulated[bodyStart..<(bodyStart + contentLength)])
                 self.routeRequest(connection: connection, method: method, path: path, headers: headers, body: body)
                 return

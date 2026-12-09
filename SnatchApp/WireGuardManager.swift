@@ -23,7 +23,7 @@ public enum WireGuardError: LocalizedError {
         case .unknownProfile(let name):
             return "WireGuard profile '\(name)' not found."
         case .sudoNotConfigured(let wgPath):
-            return "Passwordless sudo is not configured for \(wgPath). Toggle from Snatch's menu bar or add a scoped /etc/sudoers.d/snatch-wireguard rule."
+            return "Passwordless sudo is not configured for \(wgPath). Toggle from Snatch's menu bar UI, which prompts for Touch ID / admin password. Do not add a passwordless sudoers rule for wg-quick: config files can run PreUp/PostUp hooks as root."
         case .commandFailed(let msg):
             return msg
         }

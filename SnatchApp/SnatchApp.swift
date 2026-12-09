@@ -431,7 +431,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         *(Optional later: a second stream source `snatch_audit` with `event: "audit_digest"`, `ask: ["token"]`, `throttle: "60s"` to passively review newly seen signed apps and block telemetry/trackers in the background.)*
 
         ## 3. How Smart Guard Works
-        - **Tier 1 (instant allow, no events):** Existing/imported rules, Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself.
+        - **Tier 1 (instant allow, no events):** Existing/imported rules, non-script Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (Pine.app binaries and helpers whose responsible app is Pine.app). System shells/interpreters (curl, bash, python3, osascript) are Tier 3, not Tier 1.
         - **Tier 2 (silent allow + `audit_digest`):** Signed apps/extensions on standard ports flow immediately without pausing.
         - **Tier 3 (pause + `pending_batch`):** Only genuinely suspicious outbound flows pause (unsigned/ad-hoc binaries, shells/scripts like `bash`/`curl`/`python`/`node`/`osascript`, binaries in `/tmp` or `Downloads`, or raw-IP non-standard ports). Paused flows time out quickly (25s TCP, 8s UDP).
 

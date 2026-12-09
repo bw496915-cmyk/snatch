@@ -179,6 +179,24 @@ final class SnatchCoreTests: XCTestCase {
             XCTAssertEqual(error as? GuardrailError, .wildcardAllowAllForbidden)
         }
 
+        // 1b. `platformBinaryOnly: false` is not a constraint (matchesProcess ignores it),
+        // so it must not smuggle a global allow-all past the guardrail.
+        let sneakyAllow = FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(platformBinaryOnly: false),
+            host: HostMatcher()
+        )
+        XCTAssertTrue(sneakyAllow.process.isAnyProcess)
+        XCTAssertThrowsError(try store.addRule(sneakyAllow, viaMCP: true)) { error in
+            XCTAssertEqual(error as? GuardrailError, .wildcardAllowAllForbidden)
+        }
+        // ...while an explicit platform-binary-only scope is a real constraint.
+        XCTAssertNoThrow(try RuleEngine.validateMCPRule(FirewallRule(
+            action: .allow,
+            process: ProcessMatcher(platformBinaryOnly: true),
+            host: HostMatcher()
+        )))
+
         // 2. MCP cannot switch to allow_all bypass
         XCTAssertThrowsError(try store.setMode(.allowAll, viaMCP: true)) { error in
             XCTAssertEqual(error as? GuardrailError, .mcpModeForbidden(.allowAll))
@@ -292,11 +310,32 @@ final class SnatchCoreTests: XCTestCase {
     }
 
     func testPineControlPlaneAntiDeadlock() {
-        let pineNode = ProcessIdentity(
+        // Kernel-derived identity only: a binary inside Pine.app, or a helper whose
+        // responsible process (sourceProcessAuditToken) is Pine.app.
+        let pineHelper = ProcessIdentity(
             pid: 999,
             path: "/opt/homebrew/Cellar/node/26.7.0/bin/node",
             name: "node",
+            responsiblePath: "/Applications/Pine.app/Contents/MacOS/Pine",
             commandLine: "/opt/homebrew/bin/node /Users/alice/dev/pine/bin/pine.js service"
+        )
+        let pineAppBinary = ProcessIdentity(
+            pid: 998,
+            path: "/Applications/Pine.app/Contents/MacOS/Pine",
+            name: "Pine"
+        )
+        // argv is attacker-controlled: a pine.js-looking command line earns nothing.
+        let argvSpoof = ProcessIdentity(
+            pid: 997,
+            path: "/tmp/evil",
+            name: "evil",
+            commandLine: "/tmp/evil /.pine/pine.js"
+        )
+        // ~/.pine/ is user-writable: living there earns nothing either.
+        let dotPineBinary = ProcessIdentity(
+            pid: 996,
+            path: "/Users/alice/.pine/agent",
+            name: "agent"
         )
         let randomNode = ProcessIdentity(
             pid: 1000,
@@ -306,28 +345,24 @@ final class SnatchCoreTests: XCTestCase {
         )
         let cfg = SnatchConfig(mode: .askPine, allowApplePlatformBinaries: false)
 
-        let pineEval = RuleEngine.evaluate(
-            process: pineNode,
-            remoteIP: "142.250.185.10",
-            remoteHostname: "api.anthropic.com",
-            remotePort: 443,
-            networkProtocol: "tcp",
-            rules: [],
-            config: cfg
-        )
-        XCTAssertEqual(pineEval?.action, .allow)
-        XCTAssertEqual(pineEval?.reason, "pine_control_plane")
+        func evaluate(_ proc: ProcessIdentity) -> RuleEvaluationResult? {
+            RuleEngine.evaluate(
+                process: proc,
+                remoteIP: "142.250.185.10",
+                remoteHostname: "api.anthropic.com",
+                remotePort: 443,
+                networkProtocol: "tcp",
+                rules: [],
+                config: cfg
+            )
+        }
 
-        let randomEval = RuleEngine.evaluate(
-            process: randomNode,
-            remoteIP: "142.250.185.10",
-            remoteHostname: "evil.example.com",
-            remotePort: 443,
-            networkProtocol: "tcp",
-            rules: [],
-            config: cfg
-        )
-        XCTAssertNil(randomEval)
+        XCTAssertEqual(evaluate(pineHelper)?.reason, "pine_control_plane")
+        XCTAssertEqual(evaluate(pineAppBinary)?.reason, "pine_control_plane")
+        XCTAssertNil(evaluate(argvSpoof))
+        XCTAssertNil(evaluate(dotPineBinary))
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(argvSpoof))
+        XCTAssertFalse(RuleEngine.isPineControlPlaneProcess(randomNode))
     }
 
     func testSubscribedBlocklistIndexAndAllowlistPrecedence() {
@@ -386,5 +421,78 @@ final class SnatchCoreTests: XCTestCase {
             ),
             "blocklist"
         )
+    }
+
+    // MARK: - Regression: platform-binary fast path must not swallow Smart Guard
+
+    func testPlatformBinaryFastPathDoesNotAllowSystemScripts() {
+        // Real signatures on macOS: /usr/bin/curl, /bin/bash, /usr/bin/osascript,
+        // /usr/bin/python3 all report isPlatformBinary=true, teamID=nil.
+        // evaluate() must return nil (caller applies Smart Guard pause/deny),
+        // never an apple_platform_binary allow.
+        let cfg = SnatchConfig(mode: .smartGuard) // allowApplePlatformBinaries defaults to true
+        for (path, name, signingID) in [
+            ("/usr/bin/curl", "curl", "com.apple.curl"),
+            ("/bin/bash", "bash", "com.apple.bash"),
+            ("/usr/bin/python3", "python3", "com.apple.dt.xcode_select.tool-shim-public"),
+            ("/usr/bin/osascript", "osascript", "com.apple.osascript"),
+        ] {
+            let proc = ProcessIdentity(
+                pid: 42, path: path, name: name,
+                signingID: signingID, teamID: nil, isPlatformBinary: true
+            )
+            let eval = RuleEngine.evaluate(
+                process: proc,
+                remoteIP: "203.0.113.9",
+                remoteHostname: "evil.example.com",
+                remotePort: 443,
+                networkProtocol: "tcp",
+                rules: [],
+                config: cfg
+            )
+            XCTAssertNil(eval, "\(name) must not take the apple_platform_binary fast path")
+            XCTAssertEqual(
+                RuleEngine.smartGuardSuspicionReason(
+                    process: proc, remoteIP: "203.0.113.9",
+                    remoteHostname: "evil.example.com", remotePort: 443
+                ),
+                "script_or_shell"
+            )
+        }
+
+        // A routine platform binary still fast-paths.
+        let benign = ProcessIdentity(
+            pid: 43, path: "/usr/bin/true", name: "true",
+            signingID: "com.apple.true", teamID: nil, isPlatformBinary: true
+        )
+        let benignEval = RuleEngine.evaluate(
+            process: benign,
+            remoteIP: "203.0.113.9",
+            remoteHostname: "example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            rules: [],
+            config: cfg
+        )
+        XCTAssertEqual(benignEval?.action, .allow)
+        XCTAssertEqual(benignEval?.reason, "apple_platform_binary")
+    }
+
+    // MARK: - Regression: public-suffix-aware wildcard domains
+
+    func testWildcardDomainNeverEmitsPublicSuffix() {
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "api.anthropic.com"), "*.anthropic.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "a.b.c.d.example.com"), "*.example.com")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "example.com"), "*.example.com")
+        // Was: "*.co.uk" / "*.github.io" — a permanent rule for an entire public suffix.
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "api.example.co.uk"), "*.example.co.uk")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "example.co.uk"), "*.example.co.uk")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "foo.github.io"), "*.foo.github.io")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "github.io"), "github.io")
+        XCTAssertEqual(RuleEngine.wildcardDomain(for: "co.uk"), "co.uk")
+
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "edge.api.slack.com"), "slack.com")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "edge.api.example.co.uk"), "example.co.uk")
+        XCTAssertEqual(RuleEngine.registrableDomain(for: "foo.github.io"), "foo.github.io")
     }
 }

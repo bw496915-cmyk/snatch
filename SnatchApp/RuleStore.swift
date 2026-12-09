@@ -70,17 +70,11 @@ public final class RuleStore {
                 immutable: true,
                 createdBy: "system",
                 reason: "Anti-deadlock: Pine control plane cannot block itself"
-            ),
-            FirewallRule(
-                id: UUID(uuidString: "11111111-1111-4111-8111-111111111104")!,
-                action: .allow,
-                process: ProcessMatcher(pathPrefix: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pine/").path),
-                host: HostMatcher(),
-                persistence: .permanent,
-                immutable: true,
-                createdBy: "system",
-                reason: "Anti-deadlock: Pine local agents & MCP helpers"
             )
+            // Deliberately no ~/.pine/ blanket allow: that directory is
+            // user-writable, so any same-user process could drop a binary there
+            // and inherit an allow-all-hosts rule. Pine helpers launched by/shipped
+            // in Pine.app are covered by RuleEngine's responsible-path fast path.
         ]
     }
 

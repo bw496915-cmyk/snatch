@@ -98,7 +98,16 @@ public enum RuleEngine {
         }
 
         // 3. Optional baseline: allow Apple platform binaries unless explicitly denied above.
-        if config.allowApplePlatformBinaries && process.isPlatformBinary && process.teamID == nil {
+        // Suspicious platform binaries (system curl/bash/python3/osascript, unsigned-path or
+        // raw-IP flows) must NOT take this fast path: returning nil lets the caller apply
+        // Smart Guard tiering (pause & ask) instead of silently allowing them.
+        if config.allowApplePlatformBinaries && process.isPlatformBinary && process.teamID == nil
+            && smartGuardSuspicionReason(
+                process: process,
+                remoteIP: remoteIP,
+                remoteHostname: remoteHostname,
+                remotePort: remotePort
+            ) == nil {
             return RuleEvaluationResult(action: .allow, reason: "apple_platform_binary")
         }
 
@@ -163,13 +172,67 @@ public enum RuleEngine {
         return h == p
     }
 
+    /// Two-label public suffixes whose registrable domain is three labels deep
+    /// (e.g. `example.co.uk` under `co.uk`), plus well-known private-app suffixes
+    /// where each registrable name can be registered by anyone (`foo.github.io`).
+    /// This is a curated subset of the Public Suffix List, not the full PSL: the
+    /// invariant it guarantees is that we never emit `*.<public suffix>` itself.
+    private static let multiLabelPublicSuffixes: Set<String> = [
+        // ccTLD second-level registrations
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "sch.uk", "me.uk", "net.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "org.nz", "net.nz", "ac.nz",
+        "com.br", "org.br", "net.br",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "co.jp", "or.jp", "ne.jp", "ac.jp",
+        "co.kr", "or.kr", "ac.kr",
+        "com.tw", "org.tw", "com.hk", "org.hk",
+        "co.in", "com.in", "org.in", "ac.in",
+        "com.mx", "com.ar", "com.sg", "com.my", "co.id", "or.id",
+        "com.ph", "com.vn", "com.pl", "com.tr", "com.ua", "net.ua",
+        "co.za", "org.za", "ac.za", "com.eg", "com.ng", "com.pk", "com.bd",
+        // anyone-can-register private suffixes
+        "github.io", "gitlab.io", "bitbucket.io",
+        "herokuapp.com", "vercel.app", "netlify.app", "pages.dev",
+        "web.app", "firebaseapp.com", "appspot.com", "s3.amazonaws.com",
+        "azurewebsites.net", "cloudfront.net",
+    ]
+
+    /// Number of trailing labels that form the registrable domain for `parts`:
+    /// 3 when the last two labels are a known multi-label public suffix, else 2.
+    private static func registrableLabelCount(_ parts: [Substring]) -> Int {
+        guard parts.count >= 2 else { return parts.count }
+        let lastTwo = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        return multiLabelPublicSuffixes.contains(lastTwo) ? 3 : 2
+    }
+
+    /// The registrable domain of a hostname, suffix-aware:
+    /// "api.example.co.uk" -> "example.co.uk", "a.b.c.example.com" -> "example.com".
+    /// Returns the input unchanged when it has fewer labels than that, or when it
+    /// *is* itself a known public suffix (e.g. "github.io", "co.uk").
+    public static func registrableDomainName(for hostname: String) -> String {
+        let clean = normalizeDomain(hostname)
+        let parts = clean.split(separator: ".")
+        guard parts.count >= 2 else { return clean }
+        let count = registrableLabelCount(parts)
+        guard parts.count > count else { return clean }
+        return parts.suffix(count).joined(separator: ".")
+    }
+
     /// Converts a hostname like "api.sub.anthropic.com" into "*.anthropic.com" for domain_wildcard decisions.
+    /// Suffix-aware, so it never produces "*.co.uk" or "*.github.io": when the input
+    /// is at (or above) its registrable domain the wildcard is built from that domain,
+    /// and a bare public suffix is returned unwildcarded.
     public static func wildcardDomain(for hostname: String) -> String {
         let clean = normalizeDomain(hostname)
         let parts = clean.split(separator: ".")
         guard parts.count >= 2 else { return clean }
-        let tail = parts.suffix(2).joined(separator: ".")
-        return "*.\(tail)"
+        let count = registrableLabelCount(parts)
+        guard parts.count >= count else { return clean }
+        let registrable = parts.suffix(count).joined(separator: ".")
+        // Input was exactly the public suffix itself (e.g. "github.io"): never wildcard it.
+        if parts.count == count, multiLabelPublicSuffixes.contains(clean) { return clean }
+        return "*.\(registrable)"
     }
 
     // MARK: - Private Matchers
@@ -239,25 +302,33 @@ public enum RuleEngine {
         return score
     }
 
+    private static let pineAppPathPrefix = "/Applications/Pine.app/"
+
+    /// Anti-deadlock identity for Pine's control plane.
+    ///
+    /// Deliberately NOT based on command-line substrings or parent-path substrings:
+    /// argv is attacker-controlled (`exec -a '…/.pine/pine.js' /tmp/evil` must not
+    /// earn a blanket allow) and any user-level process can place a binary under
+    /// `~/.pine/`. Only two kernel-derived identities qualify:
+    ///   1. the connecting binary itself lives inside /Applications/Pine.app/, or
+    ///   2. its *responsible* process (sourceProcessAuditToken, resolved by the
+    ///      kernel to the app that launched it) is Pine.app — this covers helper
+    ///      interpreters Pine spawns without trusting their argv.
     public static func isPineControlPlaneProcess(_ process: ProcessIdentity) -> Bool {
-        if process.path.hasPrefix("/Applications/Pine.app/")
-            || process.path.contains("/.pine/")
-            || process.path.contains("/pine/desktop/") {
+        if process.path.hasPrefix(pineAppPathPrefix) {
             return true
         }
-        if let cmd = process.commandLine {
-            if cmd.contains("/pine/bin/pine.js")
-                || cmd.contains("/.pine/")
-                || cmd.contains("/pine/desktop")
-                || cmd.contains("/pine/mcp/") {
-                return true
-            }
-        }
-        if let parent = process.parentPath,
-           parent.hasPrefix("/Applications/Pine.app/") || parent.contains("/.pine/") {
+        if let responsible = process.responsiblePath, responsible.hasPrefix(pineAppPathPrefix) {
             return true
         }
         return false
+    }
+
+    /// True for shells, script interpreters, and raw transfer CLIs. Shared by the
+    /// Smart Guard classifier and the platform-binary fast path so the two cannot drift.
+    private static func isScriptOrShell(_ process: ProcessIdentity) -> Bool {
+        let nameLower = process.name.lowercased()
+        return scriptOrShellBinaries.contains(nameLower) || nameLower.hasPrefix("python3.")
     }
 
     // MARK: - Smart Guard Risk Classifier (Tier 1 / Tier 2 / Tier 3)
@@ -286,7 +357,6 @@ public enum RuleEngine {
             return nil
         }
 
-        let nameLower = process.name.lowercased()
         let pathLower = process.path.lowercased()
 
         // 1. Suspicious execution directory (/tmp, Downloads, Desktop, hidden dot-folders)
@@ -301,8 +371,7 @@ public enum RuleEngine {
         }
 
         // 2. Shell, script interpreter, or raw transfer CLI (unless matched by an explicit rule)
-        if scriptOrShellBinaries.contains(nameLower)
-            || nameLower.hasPrefix("python3.") {
+        if isScriptOrShell(process) {
             return "script_or_shell"
         }
 
@@ -359,11 +428,9 @@ public enum RuleEngine {
     }
 
     /// Returns a coarse registrable base domain (e.g. "edge.api.slack.com" -> "slack.com") for deduplicating async audit notices.
+    /// Suffix-aware: "edge.api.example.co.uk" -> "example.co.uk", never "co.uk".
     public static func registrableDomain(for hostname: String) -> String {
-        let clean = normalizeDomain(hostname)
-        let parts = clean.split(separator: ".")
-        guard parts.count >= 2 else { return clean }
-        return parts.suffix(2).joined(separator: ".")
+        registrableDomainName(for: hostname)
     }
 
     public static func isLoopbackIP(_ ip: String) -> Bool {
