@@ -338,7 +338,12 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         extensionClient.fetchSnapshot { [weak self] snap in
             guard let self else { return }
             self.stateLock.lock()
-            self.snapshotInFlight = false
+            // Only the current generation may clear the flag: a stale reply
+            // arriving after the safety reset (and a newer fetch's start)
+            // must not reopen single-flight overlap.
+            if self.snapshotGeneration == generation {
+                self.snapshotInFlight = false
+            }
             self.stateLock.unlock()
             guard let snap else { return }
             DispatchQueue.main.async {

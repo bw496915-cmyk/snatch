@@ -750,6 +750,14 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(bufferBytes: 10, chunkCount: PeekAccumulation.maxPeekChunks))
     }
 
+    func testPassBytesClamp() {
+        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 10, chunkCount: 10), 10)
+        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 3, chunkCount: 10), 3)
+        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 25, chunkCount: 10), 10) // clamped to chunk
+        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: -5, chunkCount: 10), 0)
+        XCTAssertEqual(PeekAccumulation.passBytes(newBytes: 5, chunkCount: 0), 0)
+    }
+
     func testInspectBinaryRejectsOversizedFile() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-oversize-\(UUID().uuidString).bin")
         defer { try? FileManager.default.removeItem(at: url) }

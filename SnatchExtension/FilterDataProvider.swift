@@ -207,7 +207,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             // completed handshake/request, whereas deciding now would be blind.
             // On-device split-hello verification remains outstanding.
             return NEFilterDataVerdict(
-                passBytes: peekState.growth,
+                passBytes: PeekAccumulation.passBytes(newBytes: peekState.growth, chunkCount: readBytes.count),
                 peekBytes: max(1, PeekAccumulation.maxPeekBytes - peekState.bytes)
             )
         }
@@ -347,7 +347,41 @@ final class FilterDataProvider: NEFilterDataProvider {
     }
 
     override func handleOutboundDataComplete(for flow: NEFilterFlow) -> NEFilterDataVerdict {
-        _ = peekQueue.sync { peekContexts.removeValue(forKey: flow.identifier) }
+        // Snapshot the buffer inside the same sync that unregisters the context,
+        // so a racing handleOutboundData call cannot mutate it while we read.
+        let removed: (context: PeekFlowContext, buffer: Data)? = peekQueue.sync {
+            guard let ctx = peekContexts.removeValue(forKey: flow.identifier) else { return nil }
+            return (ctx, ctx.buffer)
+        }
+        // A context still registered at complete time means we peeked bytes but
+        // never reached a decision (e.g. half-close after a partial ClientHello).
+        // Record it instead of letting the flow vanish from the audit trail:
+        // undecided is observable state, not a silent allow.
+        if let removed, !removed.buffer.isEmpty {
+            let ctx = removed.context
+            var hostname: String?
+            var hostnameSource: String?
+            if let sni = TLSSNIParser.extractSNI(from: removed.buffer) {
+                hostname = sni
+                hostnameSource = "tls_sni"
+            } else if let httpHost = HTTPHostParser.extractHost(from: removed.buffer) {
+                hostname = httpHost
+                hostnameSource = "http_host"
+            } else if let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
+                hostname = cached
+                hostnameSource = "dns_cache"
+            }
+            ExtensionCore.shared.recordConnection(ConnectionEvent(
+                process: ctx.process,
+                remoteIP: ctx.remoteIP,
+                remoteHostname: hostname,
+                hostnameSource: hostnameSource,
+                remotePort: ctx.remotePort,
+                networkProtocol: ctx.networkProtocol,
+                action: "allowed",
+                reason: "peek_incomplete"
+            ))
+        }
         return .allow()
     }
 

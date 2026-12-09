@@ -48,10 +48,8 @@ def post_once(line: str, token: str):
             return resp.status, resp.read().decode("utf-8").strip()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", errors="replace").strip()
-    except Exception as exc:  # transport error: surface on stderr like before
-        sys.stderr.write(f"snatch-mcp-stdio error: {exc}\n")
-        sys.stderr.flush()
-        return 0, ""
+    except Exception as exc:  # transport error: main() logs it once (no double-write here)
+        return 0, str(exc)
 
 
 def main() -> int:
@@ -86,7 +84,10 @@ def main() -> int:
             # the request carried an id, so the client fails fast instead of
             # hanging until its own timeout. Notifications (no id) stay silent
             # on stdout, per JSON-RPC.
-            sys.stderr.write(f"snatch-mcp-stdio HTTP {status}: {body}\n")
+            if status == 0:
+                sys.stderr.write(f"snatch-mcp-stdio error: {body}\n")
+            else:
+                sys.stderr.write(f"snatch-mcp-stdio HTTP {status}: {body}\n")
             sys.stderr.flush()
             frame = error_frame(line, status, body)
             if frame is not None:
@@ -104,7 +105,7 @@ def error_frame(line: str, status: int, body: str):
         return None
     if not isinstance(req, dict) or req.get("id") is None:
         return None
-    message = f"snatch HTTP {status}: {body}" if status else "snatch bridge transport error"
+    message = f"snatch HTTP {status}: {body}" if status else f"snatch bridge transport error: {body}"
     return json.dumps({
         "jsonrpc": "2.0",
         "id": req["id"],

@@ -346,6 +346,15 @@ public enum PeekAccumulation {
     public static func shouldContinuePeeking(bufferBytes: Int, chunkCount: Int) -> Bool {
         bufferBytes < maxPeekBytes && chunkCount < maxPeekChunks
     }
+
+    /// Defensive clamp for the passBytes verdict argument: never negative and
+    /// never more than the current chunk delivered. (Whether the framework
+    /// expects per-call or cumulative passBytes remains device-unverified;
+    /// per-call growth is the reading consistent with the samples, and this
+    /// clamp keeps the argument within the current chunk either way.)
+    public static func passBytes(newBytes: Int, chunkCount: Int) -> Int {
+        max(0, min(newBytes, max(0, chunkCount)))
+    }
 }
 
 // MARK: - RFC 1035 TCP Framing (2-byte length prefix)
