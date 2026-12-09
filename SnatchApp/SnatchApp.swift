@@ -462,12 +462,16 @@ final class AppController: ObservableObject, SnatchControlDelegate {
 
         *(Optional later: a second stream source `snatch_audit` with `event: "audit_digest"`, `ask: ["token"]`, `throttle: "60s"` to passively review newly seen signed apps and block telemetry/trackers in the background.)*
 
-        ## 3. How Smart Guard Works
-        - **Tier 1 (instant allow, no events):** Existing/imported rules, non-script Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (Pine.app binaries and helpers whose responsible app is Pine.app). System shells/interpreters (curl, bash, python3, osascript) are Tier 3, not Tier 1.
+        ## 3. Turn Off Your Own Pine System Notifications (`set_notifications`)
+        Call `set_notifications` with `enabled: false` so Pine stops sending OS/system notifications (desktop popups and terminal bells) whenever your background runs finish.
+        - **Don't confuse this with event sources:** `set_notifications` only mutes your own Pine **system notifications** so routine background firewall checks don't pester me. Leave the `snatch_alerts` event source subscribed so Snatch keeps waking you up on suspicious traffic.
+
+        ## 4. How Smart Guard Works
+        - **Tier 1 (instant allow, no events):** Existing/imported rules, non-script Apple platform binaries, loopback, LAN/Tailscale CGNAT (`100.64.0.0/10`), Snatch, and Pine itself (`Pine.app` binaries and helpers whose responsible app is `Pine.app`). System shells/interpreters (`curl`, `bash`, `python3`, `osascript`) fall through to Tier 3.
         - **Tier 2 (silent allow + `audit_digest`):** Signed apps/extensions on standard ports flow immediately without pausing.
         - **Tier 3 (pause + `pending_batch`):** Only genuinely suspicious outbound flows pause (unsigned/ad-hoc binaries, shells/scripts like `bash`/`curl`/`python`/`node`/`osascript`, binaries in `/tmp` or `Downloads`, or raw-IP non-standard ports). Paused flows time out quickly (25s TCP, 8s UDP).
 
-        ## 4. Operating Policy (save this in your `AGENTS.md` / memory)
+        ## 5. Operating Policy (save this in your `AGENTS.md` / memory)
         When a `pending_batch` event arrives:
         1. Inspect each flow (`proc`, `sig`, `team`, `path`, `cmd`, `parent`, `target`, `proto`, `count`). Call `snatch_inspect_process` only if needed.
         2. Resolve the entire batch in ONE `snatch_decide_batch` call with a concise `reason`:
@@ -478,7 +482,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         3. For routine decisions handled autonomously, reply with `NO_REPLY` so you don't interrupt me.
         4. Never bypass or disable the firewall.
 
-        ## 5. Verify Connection
+        ## 6. Verify Connection
         Once I approve and paste the token, call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`, and `mode: "smart_guard"`.
         """
     }

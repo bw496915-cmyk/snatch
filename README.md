@@ -4,6 +4,10 @@ Snatch is a macOS application firewall, encrypted DNS proxy, and optional WireGu
 
 It's made for [Pine](https://pine.pmnd.re), though any MCP client can connect to it. Standard clients only act when you prompt them: they can inspect traffic, edit rules, or toggle your DNS and VPN on demand. Pine is different. Because it subscribes to the live SSE events Snatch emits, your agent wakes up on its own when something suspicious tries to connect, decides whether to allow or reject it, and automatically blocks malware, telemetry, and other harmful traffic.
 
+<p align="center">
+  <img src="docs/images/panel.png" alt="The Snatch menu bar panel" width="380">
+</p>
+
 ## What is an application firewall?
 
 A regular router firewall blocks incoming traffic by port. An application firewall works the other way around: it watches *outgoing* connections from individual apps and scripts on your Mac, so you control which programs can talk to which servers.
@@ -53,27 +57,29 @@ Snatch runs in **`smart_guard`** mode by default. Normal traffic never waits for
 
 If no SSE client is connected (`sse_clients == 0`), Snatch automatically fails open so traffic isn't stuck waiting.
 
-## Build, Test & Install
+## Install
 
-**Requirements:** macOS 15+, Xcode, `xcodegen`, and a paid Apple Developer account with the Network Extension capability (`content-filter-provider` and `dns-proxy`).
+Grab the latest Developer ID signed, Apple-notarized universal build (Apple Silicon + Intel, macOS 15+) from [Releases](https://github.com/pmndre/snatch/releases/latest).
 
-Building with your own Apple Developer team? Update `DEVELOPMENT_TEAM` in [project.yml](project.yml) and `teamID` in [Shared/SharedConstants.swift](Shared/SharedConstants.swift).
+1. Unzip the archive and drag `Snatch.app` into `/Applications`. macOS won't load a System Extension from `~/Downloads`.
+2. Open Snatch, click the shield icon in the menu bar, and select **Install & Activate System Extension**.
+3. Approve Snatch in **System Settings → General → Login Items & Extensions → Network Extensions**.
+4. Click **Allow** on both the Filter and DNS Proxy prompts.
 
-macOS requires apps that host a System Extension to live in `/Applications`.
+### Build from source
+
+Want to build and sign Snatch yourself? You'll need macOS 15+, Xcode, `xcodegen`, and a paid Apple Developer account with the Network Extension capability (`content-filter-provider` and `dns-proxy`). Update `DEVELOPMENT_TEAM` in [project.yml](project.yml) and `teamID` in [Shared/SharedConstants.swift](Shared/SharedConstants.swift) to your own team, then run:
 
 ```bash
 # Run unit tests
 make test
 
-# Generate the Xcode project, build, sign, install to /Applications/Snatch.app, and launch
+# Build, sign, install to /Applications/Snatch.app, and launch
 make run
+
+# Archive, Developer ID sign, notarize with Apple, and package a universal release zip
+make release
 ```
-
-On first launch:
-
-1. Click the shield icon in the menu bar and select **Install & Activate System Extension**.
-2. Approve Snatch in **System Settings → General → Login Items & Extensions → Network Extensions**.
-3. Click **Allow** on both the Filter and DNS Proxy prompts.
 
 ## Connecting to a Pine Agent
 
