@@ -175,6 +175,9 @@ public final class MCPHandler {
                 guard let items = args["decisions"] as? [[String: Any]], !items.isEmpty else {
                     return toolError("Missing required non-empty 'decisions' array")
                 }
+                guard items.count <= SharedConstants.maxDecideBatchItems else {
+                    return toolError("Batch too large: \(items.count) decisions (max \(SharedConstants.maxDecideBatchItems) per call)")
+                }
                 var parsed: [FlowDecision] = []
                 for item in items {
                     guard let pendingID = item["id"] as? String, !pendingID.isEmpty,

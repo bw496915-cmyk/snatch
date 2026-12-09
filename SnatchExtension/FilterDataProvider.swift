@@ -3,11 +3,23 @@ import Network
 import NetworkExtension
 import os.log
 
-private struct PeekFlowContext {
+/// Reference type: the buffer/chunk state mutates across peek rounds while the
+/// context stays registered in peekContexts (all access under peekQueue).
+private final class PeekFlowContext {
     let process: ProcessIdentity
     let remoteIP: String
     let remotePort: UInt16
     let networkProtocol: String
+    /// Accumulated outbound bytes across peek chunks (split ClientHello support).
+    var buffer = Data()
+    var chunkCount = 0
+
+    init(process: ProcessIdentity, remoteIP: String, remotePort: UInt16, networkProtocol: String) {
+        self.process = process
+        self.remoteIP = remoteIP
+        self.remotePort = remotePort
+        self.networkProtocol = networkProtocol
+    }
 }
 
 final class FilterDataProvider: NEFilterDataProvider {
@@ -136,7 +148,7 @@ final class FilterDataProvider: NEFilterDataProvider {
                 withFilterInbound: false,
                 peekInboundBytes: 0,
                 filterOutbound: true,
-                peekOutboundBytes: 4096
+                peekOutboundBytes: PeekAccumulation.maxPeekBytes
             )
         }
 
@@ -158,20 +170,45 @@ final class FilterDataProvider: NEFilterDataProvider {
         readBytesStartOffset offset: Int,
         readBytes: Data
     ) -> NEFilterDataVerdict {
-        guard let ctx = peekQueue.sync(execute: { peekContexts.removeValue(forKey: flow.identifier) }) else {
+        guard let ctx = peekQueue.sync(execute: { peekContexts[flow.identifier] }) else {
             return .allow()
         }
 
         var hostname: String?
         var hostnameSource: String?
 
-        if let sni = TLSSNIParser.extractSNI(from: readBytes) {
-            hostname = sni
-            hostnameSource = "tls_sni"
-        } else if let httpHost = HTTPHostParser.extractHost(from: readBytes) {
-            hostname = httpHost
-            hostnameSource = "http_host"
-        } else if let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
+        // Accumulate across chunks: a TLS ClientHello (or HTTP head) split over
+        // several TCP segments must still yield its hostname. Parsing the first
+        // chunk alone let a sender evade domain rules by segmenting writes.
+        let peekState: (bytes: Int, chunks: Int) = peekQueue.sync {
+            ctx.buffer = PeekAccumulation.splicedBuffer(existing: ctx.buffer, chunk: readBytes, readOffset: offset)
+            ctx.chunkCount += 1
+            if let sni = TLSSNIParser.extractSNI(from: ctx.buffer) {
+                hostname = sni
+                hostnameSource = "tls_sni"
+            } else if let httpHost = HTTPHostParser.extractHost(from: ctx.buffer) {
+                hostname = httpHost
+                hostnameSource = "http_host"
+            }
+            return (ctx.buffer.count, ctx.chunkCount)
+        }
+
+        if hostname == nil && PeekAccumulation.shouldContinuePeeking(bufferBytes: peekState.bytes, chunkCount: peekState.chunks) {
+            // Pass the bytes already seen through and peek the next chunk(s).
+            // (Multi-round peeking on NEFilterDataVerdict is the pass+peek factory,
+            // imported by Clang as the passBytes:peekBytes: initializer.)
+            // Bytes already passed cannot be recalled, but a partial ClientHello/
+            // request head is inert at the peer: dropping later still prevents a
+            // completed handshake/request, whereas deciding now would be blind.
+            return NEFilterDataVerdict(
+                passBytes: peekState.bytes,
+                peekBytes: max(1, PeekAccumulation.maxPeekBytes - peekState.bytes)
+            )
+        }
+
+        _ = peekQueue.sync { peekContexts.removeValue(forKey: flow.identifier) }
+
+        if hostname == nil, let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
             hostname = cached
             hostnameSource = "dns_cache"
         }

@@ -316,6 +316,38 @@ public enum DNSWireParser {
     }
 }
 
+// MARK: - Filter Peek Accumulation (split TLS ClientHello / HTTP request head)
+
+public enum PeekAccumulation {
+    /// Total bytes the filter will buffer while peeking for SNI/Host.
+    public static let maxPeekBytes = 4096
+    /// Max outbound chunks examined per flow before deciding without a hostname.
+    /// Bounds the stall for flows that trickle bytes or never produce a parseable
+    /// ClientHello/HTTP head: after this many chunks we decide on whatever we have
+    /// (plus DNS-cache attribution), exactly as the single-chunk peek did before.
+    public static let maxPeekChunks = 8
+
+    /// Splices a newly delivered chunk into the accumulated peek buffer by offset.
+    /// `readOffset` is the framework's readBytesStartOffset for the chunk: bytes
+    /// before it are already buffered (re-delivered overlap is dropped), bytes at
+    /// or after the current end are appended.
+    public static func splicedBuffer(existing: Data, chunk: Data, readOffset: Int) -> Data {
+        guard readOffset >= 0 else { return existing }
+        if readOffset >= existing.count {
+            return existing + chunk
+        }
+        let overlap = existing.count - readOffset
+        guard chunk.count > overlap else { return existing }
+        return existing + chunk.dropFirst(overlap)
+    }
+
+    /// Whether another peek round is worthwhile: nothing parsed yet (caller checks),
+    /// buffer and chunk count both under their caps.
+    public static func shouldContinuePeeking(bufferBytes: Int, chunkCount: Int) -> Bool {
+        bufferBytes < maxPeekBytes && chunkCount < maxPeekChunks
+    }
+}
+
 // MARK: - RFC 1035 TCP Framing (2-byte length prefix)
 
 public enum DNSMessageFramer {

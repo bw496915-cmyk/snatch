@@ -62,9 +62,15 @@ public enum ProcessInspector {
         }
         // Hashing must never run on devices/FIFOs/sockets: /dev/zero would stream
         // forever and /dev/stdin would block. Only regular files are inspectable.
-        let fileType = (try? fm.attributesOfItem(atPath: path))?[.type] as? FileAttributeType
-        guard fileType == .typeRegular else {
+        let attributes = try? fm.attributesOfItem(atPath: path)
+        guard attributes?[.type] as? FileAttributeType == .typeRegular else {
             return BinaryInspectionResult(path: path, exists: true, error: "Not a regular file")
+        }
+        // Bound the read: a multi-GB regular file (e.g. a sparse image) would
+        // otherwise be hashed to completion on the caller's thread.
+        if let size = (attributes?[.size] as? NSNumber)?.int64Value,
+           size > SharedConstants.maxBinaryInspectBytes {
+            return BinaryInspectionResult(path: path, exists: true, error: "File too large to inspect (\(size) bytes)")
         }
 
         let url = URL(fileURLWithPath: path)

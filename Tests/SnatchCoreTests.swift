@@ -684,4 +684,108 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertTrue(limiter.acquire())
         XCTAssertFalse(limiter.acquire()) // clamped: capacity never exceeds limit
     }
+
+    // MARK: - Harden round 4 regressions
+
+    func testPeekAccumulationReassemblesSplitClientHello() {
+        // Build the same synthetic ClientHello as testTLSSNIExtraction.
+        let host = "api.anthropic.com"
+        let hostBytes = Array(host.utf8)
+        var sniExt = [UInt8]()
+        let listLen = 1 + 2 + hostBytes.count
+        let extLen = 2 + listLen
+        sniExt += [0x00, 0x00]
+        sniExt += [UInt8(extLen >> 8), UInt8(extLen & 0xFF)]
+        sniExt += [UInt8(listLen >> 8), UInt8(listLen & 0xFF)]
+        sniExt += [0x00]
+        sniExt += [UInt8(hostBytes.count >> 8), UInt8(hostBytes.count & 0xFF)]
+        sniExt += hostBytes
+        var body = [UInt8]()
+        body += [0x03, 0x03]
+        body += [UInt8](repeating: 0xAA, count: 32)
+        body += [0x00]
+        body += [0x00, 0x02, 0x13, 0x01]
+        body += [0x01, 0x00]
+        body += [UInt8(sniExt.count >> 8), UInt8(sniExt.count & 0xFF)]
+        body += sniExt
+        var record = [UInt8]()
+        record += [0x16, 0x03, 0x01]
+        let hsLen = 4 + body.count
+        record += [UInt8((hsLen >> 8) & 0xFF), UInt8(hsLen & 0xFF)]
+        record += [0x01, UInt8((body.count >> 16) & 0xFF), UInt8((body.count >> 8) & 0xFF), UInt8(body.count & 0xFF)]
+        record += body
+        let full = Data(record)
+
+        // The evasion condition: chunk 1 alone parses to nothing.
+        XCTAssertNil(TLSSNIParser.extractSNI(from: Data(full.prefix(10))))
+
+        // Accumulating the second chunk at its offset recovers the SNI.
+        var acc = PeekAccumulation.splicedBuffer(existing: Data(), chunk: Data(full.prefix(10)), readOffset: 0)
+        acc = PeekAccumulation.splicedBuffer(existing: acc, chunk: Data(full.dropFirst(10)), readOffset: 10)
+        XCTAssertEqual(TLSSNIParser.extractSNI(from: acc), host)
+
+        // Re-delivered overlap (offset < buffered) must not duplicate bytes.
+        let redelivered = PeekAccumulation.splicedBuffer(existing: Data(full.prefix(20)), chunk: full, readOffset: 0)
+        XCTAssertEqual(redelivered, full)
+
+        // Continue-peeking caps.
+        XCTAssertTrue(PeekAccumulation.shouldContinuePeeking(bufferBytes: 10, chunkCount: 1))
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(bufferBytes: PeekAccumulation.maxPeekBytes, chunkCount: 1))
+        XCTAssertFalse(PeekAccumulation.shouldContinuePeeking(bufferBytes: 10, chunkCount: PeekAccumulation.maxPeekChunks))
+    }
+
+    func testInspectBinaryRejectsOversizedFile() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-oversize-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: url) }
+        _ = FileManager.default.createFile(atPath: url.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: url)
+        fh.truncateFile(atOffset: 3 * 1024 * 1024 * 1024) // sparse 3 GiB
+        try fh.close()
+
+        let result = ProcessInspector.inspectBinaryOnDisk(path: url.path)
+        XCTAssertTrue(result.exists)
+        XCTAssertNil(result.sha256)
+        XCTAssertNotNil(result.error)
+
+        // A normal small binary still inspects (positive control).
+        let ok = ProcessInspector.inspectBinaryOnDisk(path: "/usr/bin/true")
+        XCTAssertTrue(ok.exists)
+        XCTAssertNotNil(ok.sha256)
+    }
+
+    func testDecideBatchRejectsOversizedBatch() throws {
+        final class Stub: SnatchControlDelegate {
+            var batchCount = -1
+            func mcpGetStatus() -> [String: Any] { [:] }
+            func mcpListPending() -> [PendingFlow] { [] }
+            func mcpListRules() -> [FirewallRule] { [] }
+            func mcpRecentConnections(limit: Int, processFilter: String?, hostFilter: String?, actionFilter: String?) -> [ConnectionEvent] { [] }
+            func mcpRecentDNS(limit: Int, domainFilter: String?, actionFilter: String?) -> [DNSLogEntry] { [] }
+            func mcpDecideFlow(_ d: FlowDecision) throws -> [String: Any] { [:] }
+            func mcpDecideBatch(_ ds: [FlowDecision]) throws -> [String: Any] { batchCount = ds.count; return ["resolved": ds.count] }
+            func mcpAddRule(_ r: FirewallRule) throws -> FirewallRule { r }
+            func mcpRemoveRule(id: UUID) throws -> Bool { false }
+            func mcpSetDNSBlock(domain: String, blocked: Bool) -> [String] { [] }
+            func mcpSetDNSUpstream(mode: DNSUpstreamMode, dohURL: String?, dotHost: String?, dotServerName: String?, dotPort: UInt16?) -> DNSConfig { DNSConfig() }
+            func mcpSetMode(_ m: FirewallMode) throws -> SnatchConfig { SnatchConfig() }
+            func mcpReloadRules() -> [String: Any] { [:] }
+            func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any] { [:] }
+            func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any] { [:] }
+        }
+        let stub = Stub()
+        let handler = MCPHandler(delegate: stub)
+        func callBatch(_ n: Int) throws -> [String: Any] {
+            let items = (0..<n).map { "{\"id\":\"flow-\($0)\",\"action\":\"allow\"}" }.joined(separator: ",")
+            let req = Data("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"snatch_decide_batch\",\"arguments\":{\"decisions\":[\(items)]}}}".utf8)
+            let resp = try XCTUnwrap(handler.handleJSONRPC(req))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: resp) as? [String: Any])
+        }
+        let over = try callBatch(SharedConstants.maxDecideBatchItems + 1)
+        let overResult = try XCTUnwrap((over["result"] as? [String: Any])?["isError"] as? Bool)
+        XCTAssertTrue(overResult)
+        XCTAssertEqual(stub.batchCount, -1) // delegate never reached
+
+        _ = try callBatch(SharedConstants.maxDecideBatchItems)
+        XCTAssertEqual(stub.batchCount, SharedConstants.maxDecideBatchItems)
+    }
 }

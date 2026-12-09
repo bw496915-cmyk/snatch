@@ -28,6 +28,10 @@ public enum SharedConstants {
     /// Cap on concurrent upstream DNS queries in flight (DoH/DoT/plain). Beyond
     /// this, queries fail fast instead of piling up tasks/connections unbounded.
     public static let maxConcurrentUpstreamDNS = 32
+    /// Largest regular file `snatch_inspect_process` will read/hash (2 GiB).
+    public static let maxBinaryInspectBytes: Int64 = 2_147_483_648
+    /// Largest `snatch_decide_batch` item count accepted in one MCP call.
+    public static let maxDecideBatchItems = 100
 
     /// Kernel-enforced code signing requirement for XPC clients connecting to the System Extension.
     public static let hostAppCodeSigningRequirement =

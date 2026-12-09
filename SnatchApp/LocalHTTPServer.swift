@@ -26,6 +26,10 @@ final class LocalHTTPServer {
     /// soon as routing begins, so long-lived SSE streams are exempt. Without it
     /// a stalled/slow connection holds its slot forever.
     private static let requestTimeoutSeconds: TimeInterval = 15
+    /// Cap on simultaneous pre-routing requests plus open SSE streams. Excess
+    /// connections are refused immediately instead of accumulating
+    /// timers/buffers (each pending request may hold up to maxRequestBytes).
+    private static let maxConcurrentConnections = 64
     private var requestTimers: [ObjectIdentifier: DispatchSourceTimer] = [:]
 
     var onSSEClientCountChanged: ((Int) -> Void)?
@@ -139,6 +143,12 @@ final class LocalHTTPServer {
     // MARK: - HTTP Connection Framing
 
     private func handleConnection(_ connection: NWConnection) {
+        // requestTimers holds pre-routing connections; sseClients holds routed
+        // streams. Both are only mutated on `queue`, as is this handler.
+        guard requestTimers.count + sseClients.count < Self.maxConcurrentConnections else {
+            connection.cancel()
+            return
+        }
         connection.start(queue: queue)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + Self.requestTimeoutSeconds)
