@@ -1,8 +1,8 @@
 # Snatch
 
-Snatch is a macOS application firewall, encrypted DNS proxy, and optional WireGuard VPN controller built for AI agents. It's made for [Pine](https://pine.pmnd.re) and also works with other MCP clients.
+Snatch is a macOS application firewall, encrypted DNS proxy, and optional WireGuard VPN controller built for AI agents.
 
-Any MCP client can inspect traffic, edit rules, or toggle DNS and VPN when you prompt it. With [Pine](https://pine.pmnd.re), the firewall becomes active on its own: because Pine can receive the live events that Snatch emits (SSE), your agent wakes up automatically to review suspicious connections, decide whether to accept or reject new rules, and auto-block harmful traffic, malware, and telemetry without waiting for you.
+It's made for [Pine](https://pine.pmnd.re), though any MCP client can connect to it. Standard clients only act when you prompt them: they can inspect traffic, edit rules, or toggle your DNS and VPN on demand. Pine is different. Because it subscribes to the live SSE events Snatch emits, your agent wakes up on its own when something suspicious tries to connect, decides whether to allow or reject it, and automatically blocks malware, telemetry, and other harmful traffic.
 
 ## What is an application firewall?
 
