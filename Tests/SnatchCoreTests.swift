@@ -644,4 +644,44 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertEqual(code, 0)
         XCTAssertEqual(output.count, 200001) // payload + trailing newline
     }
+
+    // MARK: - Deeper residuals (F7/F10)
+
+    func testDNSMessageFramerDrainsPipelinedMessages() {
+        func frame(_ payload: [UInt8]) -> Data {
+            var d = Data([UInt8((payload.count >> 8) & 0xFF), UInt8(payload.count & 0xFF)])
+            d.append(Data(payload))
+            return d
+        }
+        var wire = frame([1, 2, 3])
+        wire.append(frame([4, 5]))
+
+        let first = DNSMessageFramer.nextMessage(in: wire)
+        XCTAssertEqual(first?.message, Data([1, 2, 3]))
+        let second = first.flatMap { DNSMessageFramer.nextMessage(in: $0.remaining) }
+        XCTAssertEqual(second?.message, Data([4, 5]))
+        XCTAssertTrue(second?.remaining.isEmpty == true)
+
+        XCTAssertNil(DNSMessageFramer.nextMessage(in: Data()))
+        XCTAssertNil(DNSMessageFramer.nextMessage(in: Data([0])))
+        XCTAssertNil(DNSMessageFramer.nextMessage(in: Data([0, 5, 1, 2]))) // partial payload
+        XCTAssertNotNil(DNSMessageFramer.nextMessage(in: Data([0, 0]))) // zero-length message is complete
+    }
+
+    func testUpstreamQueryLimiterBoundsConcurrency() {
+        let limiter = UpstreamQueryLimiter(limit: 3)
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertFalse(limiter.acquire()) // at limit
+
+        limiter.release()
+        XCTAssertTrue(limiter.acquire()) // slot freed
+
+        limiter.release(); limiter.release(); limiter.release(); limiter.release() // over-release
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertTrue(limiter.acquire())
+        XCTAssertFalse(limiter.acquire()) // clamped: capacity never exceeds limit
+    }
 }

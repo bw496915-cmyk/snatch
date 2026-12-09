@@ -25,6 +25,9 @@ public enum SharedConstants {
     public static let maxDNSCacheEntries = 4096
     public static let maxPendingPerProcess = 3
     public static let maxTotalPending = 20
+    /// Cap on concurrent upstream DNS queries in flight (DoH/DoT/plain). Beyond
+    /// this, queries fail fast instead of piling up tasks/connections unbounded.
+    public static let maxConcurrentUpstreamDNS = 32
 
     /// Kernel-enforced code signing requirement for XPC clients connecting to the System Extension.
     public static let hostAppCodeSigningRequirement =

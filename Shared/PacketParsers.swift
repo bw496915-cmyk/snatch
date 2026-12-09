@@ -315,3 +315,21 @@ public enum DNSWireParser {
         return nil
     }
 }
+
+// MARK: - RFC 1035 TCP Framing (2-byte length prefix)
+
+public enum DNSMessageFramer {
+    /// Extracts the first complete length-prefixed message from `buffer`, if present.
+    /// Returns nil when fewer than 2 (length) or 2+length (payload) bytes are buffered.
+    /// Callers must drain repeatedly: a buffer arrived from readData may contain
+    /// several pipelined messages, and waiting for the next read before answering
+    /// the ones already buffered stalls clients that pipeline and then wait.
+    public static func nextMessage(in buffer: Data) -> (message: Data, remaining: Data)? {
+        guard buffer.count >= 2 else { return nil }
+        let length = (Int(buffer[buffer.startIndex]) << 8) | Int(buffer[buffer.startIndex + 1])
+        guard buffer.count >= 2 + length else { return nil }
+        let message = Data(buffer[buffer.startIndex + 2 ..< buffer.startIndex + 2 + length])
+        let remaining = Data(buffer.dropFirst(2 + length))
+        return (message, remaining)
+    }
+}
