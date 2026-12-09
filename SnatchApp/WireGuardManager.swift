@@ -327,6 +327,11 @@ final class WireGuardManager: ObservableObject {
         }
     }
 
+    /// Grace period for pipe drainage after the child exits. A grandchild that
+    /// inherits stdout can hold the pipe open indefinitely; without a bound the
+    /// drain wait (and the toggle stateLock held by callers) wedges forever.
+    private static let drainGraceSeconds: TimeInterval = 5
+
     /// Runs a child process capturing combined stdout/stderr. The pipe is drained
     /// on a reader thread *while* the child runs: waiting first and reading after
     /// deadlocks once output exceeds the 64 KB pipe buffer (child blocks writing,
@@ -347,15 +352,29 @@ final class WireGuardManager: ObservableObject {
         do {
             try proc.run()
             let drained = DispatchSemaphore(value: 0)
+            let captureLock = NSLock()
             var captured = Data()
             let reader = Thread {
-                captured = pipe.fileHandleForReading.readDataToEndOfFile()
+                let handle = pipe.fileHandleForReading
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break } // EOF: all write ends closed
+                    captureLock.lock()
+                    captured.append(chunk)
+                    captureLock.unlock()
+                }
                 drained.signal()
             }
             reader.start()
             proc.waitUntilExit()
-            drained.wait()
-            let text = String(data: captured, encoding: .utf8) ?? ""
+            // Bounded grace: if a grandchild holds the pipe open after the child
+            // exits, return what was captured instead of wedging the caller
+            // (performToggle holds stateLock across this call).
+            _ = drained.wait(timeout: .now() + Self.drainGraceSeconds)
+            captureLock.lock()
+            let snapshot = captured
+            captureLock.unlock()
+            let text = String(data: snapshot, encoding: .utf8) ?? ""
             return (proc.terminationStatus, text)
         } catch {
             return (-1, error.localizedDescription)

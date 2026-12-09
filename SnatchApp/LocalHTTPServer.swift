@@ -194,6 +194,7 @@ final class LocalHTTPServer {
 
                 let lines = headerText.components(separatedBy: "\r\n")
                 guard let requestLine = lines.first else {
+                    self.cancelRequestTimer(for: connection)
                     connection.cancel()
                     return
                 }
@@ -235,6 +236,7 @@ final class LocalHTTPServer {
 
                 if availableBody < contentLength {
                     if isComplete {
+                        self.cancelRequestTimer(for: connection)
                         connection.cancel()
                         return
                     }
@@ -243,6 +245,7 @@ final class LocalHTTPServer {
                 }
 
                 guard bodyStart + contentLength <= accumulated.count else {
+                    self.cancelRequestTimer(for: connection)
                     connection.cancel()
                     return
                 }
@@ -252,6 +255,7 @@ final class LocalHTTPServer {
             }
 
             if isComplete {
+                self.cancelRequestTimer(for: connection)
                 connection.cancel()
             } else {
                 self.readHTTPRequest(from: connection, buffer: accumulated)
@@ -348,6 +352,9 @@ final class LocalHTTPServer {
     }
 
     private func sendResponse(_ connection: NWConnection, status: String, contentType: String, body: Data) {
+        // Terminal for this connection (Connection: close): release its
+        // pre-routing slot immediately instead of at timer fire.
+        cancelRequestTimer(for: connection)
         let headers = """
         HTTP/1.1 \(status)\r
         Content-Type: \(contentType)\r

@@ -10,6 +10,7 @@ Token resolution order:
   2. ~/.config/snatch/token
 """
 
+import json
 import os
 import sys
 import urllib.error
@@ -79,10 +80,36 @@ def main() -> int:
                 sys.stdout.flush()
         elif status == 202:
             pass  # notification accepted, no response body (unchanged)
-        elif status:
+        else:
+            # Terminal failure (HTTP error after the 401 retry, or transport
+            # error): surface it on stderr AND as a JSON-RPC error frame when
+            # the request carried an id, so the client fails fast instead of
+            # hanging until its own timeout. Notifications (no id) stay silent
+            # on stdout, per JSON-RPC.
             sys.stderr.write(f"snatch-mcp-stdio HTTP {status}: {body}\n")
             sys.stderr.flush()
+            frame = error_frame(line, status, body)
+            if frame is not None:
+                sys.stdout.write(frame + "\n")
+                sys.stdout.flush()
     return 0
+
+
+def error_frame(line: str, status: int, body: str):
+    """JSON-RPC -32603 error response echoing the request id, or None for
+    notifications/unparseable input."""
+    try:
+        req = json.loads(line)
+    except Exception:
+        return None
+    if not isinstance(req, dict) or req.get("id") is None:
+        return None
+    message = f"snatch HTTP {status}: {body}" if status else "snatch bridge transport error"
+    return json.dumps({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "error": {"code": -32603, "message": message[:200]},
+    })
 
 
 if __name__ == "__main__":

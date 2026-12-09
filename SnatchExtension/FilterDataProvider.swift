@@ -180,7 +180,8 @@ final class FilterDataProvider: NEFilterDataProvider {
         // Accumulate across chunks: a TLS ClientHello (or HTTP head) split over
         // several TCP segments must still yield its hostname. Parsing the first
         // chunk alone let a sender evade domain rules by segmenting writes.
-        let peekState: (bytes: Int, chunks: Int) = peekQueue.sync {
+        let peekState: (bytes: Int, growth: Int, chunks: Int) = peekQueue.sync {
+            let before = ctx.buffer.count
             ctx.buffer = PeekAccumulation.splicedBuffer(existing: ctx.buffer, chunk: readBytes, readOffset: offset)
             ctx.chunkCount += 1
             if let sni = TLSSNIParser.extractSNI(from: ctx.buffer) {
@@ -190,18 +191,23 @@ final class FilterDataProvider: NEFilterDataProvider {
                 hostname = httpHost
                 hostnameSource = "http_host"
             }
-            return (ctx.buffer.count, ctx.chunkCount)
+            return (ctx.buffer.count, ctx.buffer.count - before, ctx.chunkCount)
         }
 
         if hostname == nil && PeekAccumulation.shouldContinuePeeking(bufferBytes: peekState.bytes, chunkCount: peekState.chunks) {
-            // Pass the bytes already seen through and peek the next chunk(s).
-            // (Multi-round peeking on NEFilterDataVerdict is the pass+peek factory,
-            // imported by Clang as the passBytes:peekBytes: initializer.)
+            // Pass the bytes newly delivered by this call through and peek the
+            // next chunk(s). passBytes is per-call (growth), matching the
+            // documented "pass a chunk" semantics and every sample's
+            // passBytes: readBytes.count usage — a cumulative total would
+            // exceed the current chunk from round 2 onward. (Multi-round
+            // peeking on NEFilterDataVerdict is the pass+peek factory, imported
+            // by Clang as the passBytes:peekBytes: initializer.)
             // Bytes already passed cannot be recalled, but a partial ClientHello/
             // request head is inert at the peer: dropping later still prevents a
             // completed handshake/request, whereas deciding now would be blind.
+            // On-device split-hello verification remains outstanding.
             return NEFilterDataVerdict(
-                passBytes: peekState.bytes,
+                passBytes: peekState.growth,
                 peekBytes: max(1, PeekAccumulation.maxPeekBytes - peekState.bytes)
             )
         }

@@ -645,6 +645,22 @@ final class SnatchCoreTests: XCTestCase {
         XCTAssertEqual(output.count, 200001) // payload + trailing newline
     }
 
+    func testRunProcessReturnsDespiteGrandchildHoldingPipe() {
+        // Child exits promptly but spawns a grandchild that inherits stdout and
+        // sleeps holding the pipe open: EOF never arrives. The drain wait must
+        // time out (grace period) and return what was captured, not wedge.
+        let code = "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print('ready', flush=True)"
+        let t0 = Date()
+        let (status, output) = WireGuardManager.runProcess(
+            executable: "/usr/bin/python3",
+            arguments: ["-c", code],
+            environment: nil
+        )
+        XCTAssertEqual(status, 0)
+        XCTAssertTrue(output.contains("ready"))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 20)
+    }
+
     // MARK: - Deeper residuals (F7/F10)
 
     func testDNSMessageFramerDrainsPipelinedMessages() {
