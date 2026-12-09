@@ -58,12 +58,18 @@ Subscribe to **`pending_batch`** (high-signal Tier 3 paused flows):
 
 *(Optional second source `snatch_audit` with `event: "audit_digest"`, `ask: ["token"]`, `throttle: "60s"` if you also want the agent to passively review newly seen signed apps and block telemetry/trackers in the background.)*
 
-## 4. Available Snatch MCP Tools (16 tools)
+## 4. Turn Off the Agent's Own Pine System Notifications (`set_notifications`)
+
+Have the `snatch` agent call `set_notifications` with `enabled: false` so Pine stops sending OS/system notifications (desktop popups and terminal bells) whenever routine background firewall runs finish.
+
+- **Don't confuse this with event sources:** `set_notifications` only mutes the agent's own Pine **system notifications**. Keep the `snatch_alerts` event source subscribed so Snatch still wakes the agent on suspicious traffic.
+
+## 5. Available Snatch MCP Tools (16 tools)
 
 - **Read-only (`readOnlyHint: true`):** `snatch_status` (includes `vpn` and `dns_subscriptions` status), `snatch_list_pending`, `snatch_list_rules`, `snatch_recent_connections`, `snatch_recent_dns`, `snatch_inspect_process`.
 - **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block` (unblocking also allowlists over subscribed lists), `snatch_dns_subscriptions` (`list` | `enable` | `disable` | `add` | `remove` | `refresh`), `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_allow` | `silent_deny`), `snatch_reload_rules`, `snatch_set_vpn` (`{enabled, profile?}` for toggling discovered WireGuard VPN profiles).
 
-## 5. `AGENTS.md` for the `snatch` Agent
+## 6. `AGENTS.md` for the `snatch` Agent
 
 ```markdown
 # Snatch — macOS Firewall & Encrypted DNS Guardian
@@ -92,7 +98,7 @@ Review `new_activity` silently: block obvious telemetry/tracker domains via `sna
 - Prefer `signing_id` + `team_id` and scoped domains over broad allow rules.
 ```
 
-## 6. Post-Setup Verification
+## 7. Post-Setup Verification
 
 1. Call `snatch_status` and confirm `xpc_connected: true`, `filter_running: true`, `dns_proxy_running: true`, `sse_clients >= 1`.
 2. Set mode to `smart_guard` via `snatch_set_mode("smart_guard")`.

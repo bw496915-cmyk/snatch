@@ -4,6 +4,10 @@ Snatch is a macOS application firewall, encrypted DNS proxy, and optional WireGu
 
 It's made for [Pine](https://pine.pmnd.re), though any MCP client can connect to it. Standard clients only act when you prompt them: they can inspect traffic, edit rules, or toggle your DNS and VPN on demand. Pine is different. Because it subscribes to the live SSE events Snatch emits, your agent wakes up on its own when something suspicious tries to connect, decides whether to allow or reject it, and automatically blocks malware, telemetry, and other harmful traffic.
 
+<p align="center">
+  <img src="docs/images/panel.png" alt="The Snatch menu bar panel" width="380">
+</p>
+
 ## What is an application firewall?
 
 A regular router firewall blocks incoming traffic by port. An application firewall works the other way around: it watches *outgoing* connections from individual apps and scripts on your Mac, so you control which programs can talk to which servers.
