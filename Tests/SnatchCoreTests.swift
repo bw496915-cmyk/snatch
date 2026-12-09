@@ -202,6 +202,14 @@ final class SnatchCoreTests: XCTestCase {
             XCTAssertEqual(error as? GuardrailError, .mcpModeForbidden(.allowAll))
         }
 
+        // 2b. silent_allow is bypass-equivalent and likewise UI-only via MCP;
+        // silent_deny (incident lockdown) stays agent-switchable.
+        XCTAssertThrowsError(try store.setMode(.silentAllow, viaMCP: true)) { error in
+            XCTAssertEqual(error as? GuardrailError, .mcpModeForbidden(.silentAllow))
+        }
+        XCTAssertNoThrow(try store.setMode(.silentDeny, viaMCP: true))
+        XCTAssertNoThrow(try store.setMode(.smartGuard, viaMCP: true))
+
         // 3. MCP cannot delete an immutable anti-deadlock rule
         let immutableID = RuleStore.defaultImmutableRules().first!.id
         XCTAssertThrowsError(try store.removeRule(id: immutableID, viaMCP: true)) { error in
@@ -547,5 +555,37 @@ final class SnatchCoreTests: XCTestCase {
             seen.insert(id)
         }
         XCTAssertEqual(seen.count, 1000)
+    }
+
+    // MARK: - Enhance regressions
+
+    func testNeedsHostnamePeekForCacheAttribution() {
+        // Unknown hostname (TCP): peek.
+        XCTAssertTrue(RuleEngine.needsHostnamePeek(knownHostname: nil, hostnameSource: nil, isTCP: true))
+        // DNS-cache attribution is not proof (shared CDN IPs): still peek so
+        // TLS SNI, not the cache, decides domain rules.
+        XCTAssertTrue(RuleEngine.needsHostnamePeek(knownHostname: "cdn.example.com", hostnameSource: "dns_cache", isTCP: true))
+        // Flow-supplied hostname names the requested endpoint: no peek needed.
+        XCTAssertFalse(RuleEngine.needsHostnamePeek(knownHostname: "api.example.com", hostnameSource: "flow", isTCP: true))
+        // UDP has no ClientHello to peek.
+        XCTAssertFalse(RuleEngine.needsHostnamePeek(knownHostname: nil, hostnameSource: nil, isTCP: false))
+        XCTAssertFalse(RuleEngine.needsHostnamePeek(knownHostname: "cdn.example.com", hostnameSource: "dns_cache", isTCP: false))
+    }
+
+    func testCappedDataCollectorEnforcesLimit() {
+        let collector = CappedDataCollector(limit: 10)
+        XCTAssertTrue(collector.append(Data(repeating: 0x61, count: 6)))
+        XCTAssertEqual(collector.data.count, 6)
+        // Crossing the cap: refused, buffered data dropped, collector latched.
+        XCTAssertFalse(collector.append(Data(repeating: 0x62, count: 5)))
+        XCTAssertTrue(collector.exceededLimit)
+        XCTAssertTrue(collector.data.isEmpty)
+        XCTAssertFalse(collector.append(Data(repeating: 0x63, count: 1)))
+
+        // Exactly at the cap is accepted.
+        let exact = CappedDataCollector(limit: 4)
+        XCTAssertTrue(exact.append(Data(repeating: 0x61, count: 4)))
+        XCTAssertFalse(exact.exceededLimit)
+        XCTAssertEqual(exact.data.count, 4)
     }
 }

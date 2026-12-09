@@ -128,7 +128,11 @@ public enum RuleEngine {
     }
 
     public static func validateMCPModeChange(_ mode: FirewallMode) throws {
-        if mode == .allowAll {
+        // silent_allow is bypass-equivalent (every unknown flow allowed; only
+        // explicit deny rules still bite), so both bypass
+        // modes are local-UI-only. silent_deny (incident lockdown) and the
+        // interactive modes remain MCP-switchable.
+        if mode == .allowAll || mode == .silentAllow {
             throw GuardrailError.mcpModeForbidden(mode)
         }
     }
@@ -343,6 +347,21 @@ public enum RuleEngine {
     private static let standardWebAndMailPorts: Set<UInt16> = [
         53, 80, 123, 443, 465, 587, 853, 993, 995, 5223, 5228, 8080, 8443
     ]
+
+    /// Whether the filter must peek at the first outbound chunk (TLS SNI / HTTP Host)
+    /// before evaluating rules for a new TCP flow.
+    ///
+    /// A hostname from the shared DNS cache is *attribution*, not proof: many names
+    /// share one CDN IP and the cache keeps only the last resolver, so evaluating
+    /// allow/deny rules against the cached name would let co-hosted domains ride
+    /// each other's rules. Cached attributions therefore still peek (SNI wins in
+    /// handleOutboundData; the cache remains only a fallback). A hostname supplied
+    /// by the flow itself (remoteHostname) names the endpoint the app asked the
+    /// system to connect to and needs no peek. UDP has no ClientHello to peek.
+    public static func needsHostnamePeek(knownHostname: String?, hostnameSource: String?, isTCP: Bool) -> Bool {
+        guard isTCP else { return false }
+        return knownHostname == nil || hostnameSource == "dns_cache"
+    }
 
     /// Returns a non-nil risk reason when a flow should pause & ask Pine in `smart_guard` mode.
     /// Returns nil for routine signed apps / VPN extensions / LAN traffic (Tier 2 silent-allow + async audit).

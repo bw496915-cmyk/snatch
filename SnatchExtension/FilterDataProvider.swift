@@ -117,26 +117,14 @@ final class FilterDataProvider: NEFilterDataProvider {
             return .allow()
         }
 
-        // In smart_guard mode, fast-path Tier 2 signed apps immediately if we don't need SNI to know they're safe,
-        // or peek SNI only when we want the domain for rule matching / audit.
-        if config.mode == .smartGuard && hostname == nil && socketFlow.socketProtocol == IPPROTO_TCP {
-            let ctx = PeekFlowContext(
-                process: process,
-                remoteIP: remoteIP,
-                remotePort: remotePort,
-                networkProtocol: proto
-            )
-            peekQueue.sync { peekContexts[socketFlow.identifier] = ctx }
-            return .filterDataVerdict(
-                withFilterInbound: false,
-                peekInboundBytes: 0,
-                filterOutbound: true,
-                peekOutboundBytes: 4096
-            )
-        }
-
-        // If we don't know the hostname yet and it's outbound TCP, peek the first chunk to inspect TLS SNI or HTTP Host.
-        if hostname == nil && socketFlow.socketProtocol == IPPROTO_TCP {
+        // Peek the first outbound chunk (TLS SNI / HTTP Host) when the hostname is
+        // unknown or only DNS-cache-attributed. Cache attribution must not decide
+        // rules sight-unseen: shared CDN IPs make IP->name mappings ambiguous.
+        if RuleEngine.needsHostnamePeek(
+            knownHostname: hostname,
+            hostnameSource: hostnameSource,
+            isTCP: socketFlow.socketProtocol == IPPROTO_TCP
+        ) {
             let ctx = PeekFlowContext(
                 process: process,
                 remoteIP: remoteIP,

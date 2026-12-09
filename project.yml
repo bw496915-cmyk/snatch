@@ -73,6 +73,7 @@ targets:
       - path: Shared
       - path: SnatchApp/RuleStore.swift
       - path: SnatchApp/MCPHandler.swift
+      - path: SnatchApp/BlocklistManager.swift
       - path: Tests
     settings:
       base:
